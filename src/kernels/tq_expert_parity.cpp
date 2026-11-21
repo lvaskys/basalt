@@ -57,6 +57,12 @@ uint16_t f16_bits(float v) {
     return b;
 }
 
+float from_f16_bits(uint16_t bits) {
+    __half_raw raw;
+    raw.x = bits;
+    return __half2float(__half(raw));
+}
+
 // random trellis rows: any stream is a valid trellis; the block scales are small positive fp16 values
 void random_rows(int type, uint8_t* dst, int64_t rows, int64_t n, std::mt19937& rng) {
     const size_t row = k::iq_row_bytes(type, n), bsz = row / (size_t) (n / 128);
@@ -300,7 +306,7 @@ int check_pair(int gu, int dn, bool had, const Gpu& g, cudaStream_t s, bool peer
         CK(cudaMemcpyAsync(xo.data(), g.out, xo.size() * 2, cudaMemcpyDeviceToHost, s));
         CK(cudaStreamSynchronize(s));
         std::vector<float> xf(x.size());
-        for (size_t i = 0; i < xf.size(); ++i) { __half_raw r; r.x = xo[i]; xf[i] = __half2float(__half(r)); }
+        for (size_t i = 0; i < xf.size(); ++i) xf[i] = from_f16_bits(xo[i]);
         std::printf("  gpu hadamard_rows_f16 vs cpu float rotation: rel %.2e\n", rel(xf, xr));
         if (!(rel(xf, xr) < 2e-3)) ++failures;
     }
@@ -476,7 +482,7 @@ int main(int argc, char** argv) {
         for (auto& v : x) v = nd(rng);
         std::vector<uint16_t> xh(x.size()), xo(x.size());
         for (size_t i = 0; i < x.size(); ++i) xh[i] = f16_bits(x[i]);
-        for (size_t i = 0; i < x.size(); ++i) { __half hv; std::memcpy(&hv, &xh[i], 2); x[i] = __half2float(hv); }
+        for (size_t i = 0; i < x.size(); ++i) x[i] = from_f16_bits(xh[i]);
         xr = x;
         for (int64_t r = 0; r < rows; ++r) cpu::hadamard_rotate(xr.data() + r * w, (int) w, 128, nullptr);
         uint16_t* d = nullptr;
@@ -487,7 +493,7 @@ int main(int argc, char** argv) {
         CK(cudaStreamSynchronize(s));
         cudaFree(d);
         std::vector<float> xf(x.size());
-        for (size_t i = 0; i < xf.size(); ++i) { __half hv; std::memcpy(&hv, &xo[i], 2); xf[i] = __half2float(hv); }
+        for (size_t i = 0; i < xf.size(); ++i) xf[i] = from_f16_bits(xo[i]);
         std::printf("hadamard_rows_f16 over %lld rows vs cpu float rotation: rel %.2e\n", (long long) rows, rel(xf, xr));
         if (!(rel(xf, xr) < 2e-3)) ++failures;
     }
