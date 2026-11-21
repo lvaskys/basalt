@@ -24,6 +24,7 @@ build. Geometry: 2560 hidden, 4 hyper-connection streams, 48 layers (36 GDN, 12 
 | Stage | Format | Arithmetic |
 |---|---|---|
 | Routed experts (GGUF packs) | GGUF blocks, byte for byte; mixed types across layers, and within one (UD-IQ1_S: IQ2_S gate, IQ2_XXS up) | q8_1 activations, dp4a or int8 mma, fp32 scales |
+| Routed experts (Gyro) | APR trellis blocks of 128 weights. Gyro-L uses TQP5, TQP6 and TQP7. Gyro-M uses TQ2_T. | int8 codebook and Q8_1 activations on the GPU, int16 codebook and Q8_0 activations on the CPU |
 | Routed experts (NVFP4) | NVIDIA's E2M1 codes and UE4M3 scales, 4.5 bits/weight; FP32 tail `{s_gate, s_up, s_down}` | q8_1 activations, exact int32 per 16-value sub-block, fp32 scales; tails applied in fp32 |
 | Dense projections (attention, GDN qkv/z/out, QSA) | Q8_0 (or Q6_K in the NVFP4 pack; Q4_K/Q5_K/Q6_K in others) | q8_1 activations, int8 tensor-core dot, exact int32 per 32 block |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored | fp32 activations and sums |
@@ -42,6 +43,10 @@ GPU experts run the same kernels on every tier, so an expert gives the same bits
 ggml's `vec_dot_type` (Q8_K per 256 for i-quant gate/up, Q8_0 for down). They round about 1% of a layer's routed output differently, so
 which experts sit where changes the last bits. Pin `--adapt-swaps 0 --peer-adapt-swaps 0` for identity checks.
 
+Folded Gyro experts use `experts.hadamard` to transform both inputs in FP32 before activation quantization. Gate and up
+share the rotation of the routed activation. The down projection rotates the SwiGLU output. The host plans the decode
+experts for these formats, including the experts computed by an Ampere peer.
+
 ### Prefill
 
 Prefill is a different computation from decode: fp16 and BF16 GEMMs, int8 MMQ, and FP4 tensor cores for NVFP4 experts. The gate
@@ -51,6 +56,7 @@ scores the decode path.
 |---|---|---|
 | Dense projections | fp16 weights and activations, cuBLAS, fp32 accumulate | fp16 activations |
 | Routed experts, MMQ | q8_1 activations, int8 mma | int8 activation rounding (every MMQ format) |
+| Routed experts, Gyro | FP16 dequantized weights and cuBLAS on the primary GPU | The gathered gate/up inputs and SwiGLU outputs rotate in FP32, then round to FP16. The CPU share uses its decode arithmetic. |
 | Routed experts, FP4 tensor cores (NVFP4, chunks of 1,024 or more) | E2M1 activations with a UE4M3 scale per 16 values and one fp32 scale per token; `mma kind::mxf4nvf4` | W4A4; numerics change against MMQ |
 | Routed experts, CPU pool (chunks under 6,144 tokens) | ggml dot products, the same as decode's RAM tier | the CPU rounding above |
 | Attention | int8 and fp16 KV: q and p in fp16, one fp16 mma, fp32 accumulate (q4_0 KV: hi + lo fp16 parts) | output within 1.5e-3 of an FP64 reference |

@@ -1,6 +1,7 @@
 #include "experts.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -41,6 +42,13 @@ void Prefill::Run::Chunk::Experts::Group::prepare_products() {
         }
     } else {
         gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
+        if (lay.native) {
+            const auto& f = lay.fmt[(size_t) l];
+            if (f.had_gu)
+                basalt::kernels::hadamard_rows_f16(m.Xs, T * K, N, f.had_block,
+                                                   basalt::kernels::native_expert_gu_signs(f), m.cs);
+            if (f.had_d) down_signs = basalt::kernels::hadamard_device_signs(f.d_signs, (int) f.n_ff);
+        }
     }
     // multi-GPU: the peer's share, enqueued before the primary's own experts so both cards work at once
 }

@@ -663,8 +663,8 @@ class HadamardTest(unittest.TestCase):
         m.update(kw)
         return m
 
-    def layout(self, gu=148, d=149):
-        return [(l, gu, d, 0, 0, None) for l in range(2)]
+    def layout(self, gu=148, d=149, up=None):
+        return [(l, gu, d, 0, 0, None, gu if up is None else up) for l in range(2)]
 
     def test_no_metadata(self):
         self.assertIsNone(S.hadamard_text({}, self.layout(), self.N_EMBD, self.N_FF))
@@ -695,6 +695,8 @@ class HadamardTest(unittest.TestCase):
         for gu, d in ((42, 149), (21, 149), (148, 20)):   # Q2_0, IQ3_S gate/up; IQ4_NL down
             with self.assertRaisesRegex(S.ConvertError, "trellis types"):
                 S.hadamard_text(self.meta(), self.layout(gu=gu, d=d), self.N_EMBD, self.N_FF)
+        with self.assertRaisesRegex(S.ConvertError, "trellis types"):
+            S.hadamard_text(self.meta(), self.layout(up=21), self.N_EMBD, self.N_FF)
 
 
 if __name__ == "__main__":

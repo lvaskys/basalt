@@ -13,6 +13,7 @@
 namespace basalt::kernels::cpu {
 namespace {
 ExpertLayout g_layout;
+HadamardSpec g_hadamard;
 }
 
 const ExpertLayout& expert_layout() { return g_layout; }
@@ -209,10 +210,8 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
         err = "the model has an experts.hadamard section but its expert layout is v" + std::to_string(L.version);
         return false;
     }
-    HadamardSpec hs;
-    if (!hadamard.empty() && !hadamard_parse(hadamard, n_layers, hs, err)) return false;
-    hadamard_set(std::move(hs));
-    const HadamardSpec& h = hadamard_spec();
+    HadamardSpec h;
+    if (!hadamard.empty() && !hadamard_parse(hadamard, n_layers, h, err)) return false;
     for (int64_t l = 0; h.any() && l < n_layers; ++l) {
         NativeFmt& f = L.fmt[(size_t) l];
         f.had_block = h.block;
@@ -224,21 +223,20 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
             return false;
         }
         // only the trellis types: the Q2_0 rows and the prompt path's MMQ and FP4 kernels quantize unrotated inputs
-        if ((f.had_gu && !tq_supported(f.gu_type)) || (f.had_d && !tq_supported(f.d_type))) {
-            err = "experts.hadamard: layer " + std::to_string(l) + " folds an expert of type " +
-                  std::to_string(f.had_gu && !tq_supported(f.gu_type) ? f.gu_type : f.d_type) +
-                  "; this engine rotates the inputs of the trellis types only";
+        if ((f.had_gu && (!tq_supported(f.gu_type) || !tq_supported(f.up_type))) || (f.had_d && !tq_supported(f.d_type))) {
+            err = "experts.hadamard: layer " + std::to_string(l) + " folds a role outside the supported trellis types";
             return false;
         }
-        f.gu_signs = f.had_gu ? hadamard_signs((int) f.n_embd) : nullptr;
-        f.d_signs = f.had_d ? hadamard_signs((int) f.n_ff) : nullptr;
+        f.gu_signs = f.had_gu ? h.sign_vector((int) f.n_embd) : nullptr;
+        f.d_signs = f.had_d ? h.sign_vector((int) f.n_ff) : nullptr;
         // explicit signs are per width: a width without a vector would silently mean identity signs
-        if (!h.signs.empty() && ((f.had_gu && !f.gu_signs) || (f.had_d && !f.d_signs))) {
+        if ((h.explicit_signs || !h.signs.empty()) && ((f.had_gu && !f.gu_signs) || (f.had_d && !f.d_signs))) {
             err = "experts.hadamard: no sign vector for layer " + std::to_string(l) + "'s expert width";
             return false;
         }
     }
-    g_layout = L;
+    g_hadamard = std::move(h);
+    g_layout = std::move(L);
     return true;
 }
 

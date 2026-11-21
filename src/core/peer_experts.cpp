@@ -332,18 +332,6 @@ bool PeerExperts::verify_fill(std::string& err) {
     return true;
 }
 
-bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
-                         const int32_t* kind, std::string& err, float* out) {
-    const auto& lay = basalt::kernels::cpu::expert_layout();
-    if (!lay.native) {
-        err = "peer experts: only native packs are supported";
-        return false;
-    }
-    const auto& f = lay.fmt[(size_t) layer];
-    const auto L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.swiglu_limit, f.up_type);
-    return launch_layout(layer, L, x, ids, n_tok, k, kind, err, out);
-}
-
 bool PeerExperts::plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind, int& groups,
                        int& rows, std::string& err) {
     row_of_.clear();
@@ -526,8 +514,13 @@ bool PeerExperts::run_fetched(std::string& err) {
     return true;
 }
 
-bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids,
-                                int64_t n_tok, int64_t k, const int32_t* kind, std::string& err, float* out) {
+bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
+                         const int32_t* kind, std::string& err, float* out) {
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    if (!lay.native) {
+        err = "peer experts: only native packs are supported";
+        return false;
+    }
     const bool direct = out != nullptr;
     launched_direct_ = false;
     launched_rows_ = 0;
@@ -536,18 +529,18 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
     if (groups == 0) return true;
     launched_rows_ = rows;
     On on(device_);
+    // The full layout resolves the down projection's sign vector on this device.
+    const auto& f = lay.fmt[(size_t) layer];
+    const auto L = basalt::kernels::native_expert_layout(f);
     const cudaStream_t s = stream_;
     // direct: x is the verifier's pinned (portable) doorbell row block - copied from where it is
     if (!direct) std::memcpy(h_x_, x, (size_t) (n_tok * n_embd_) * sizeof(float));
     if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, (size_t) (n_tok * n_embd_) * sizeof(float), cudaMemcpyHostToDevice, s), "input", err) ||
         !ck(cudaMemcpyAsync(d_meta_, h_meta_, sizeof(Meta), cudaMemcpyHostToDevice, s), "plan", err))
         return false;
-    // APR: a Hadamard-folded layer rotates its input before the q8_1 quantizer, never after
-    const auto& lay_hm = basalt::kernels::cpu::expert_layout();
-    const auto& fmt_hm = lay_hm.fmt[(size_t) layer];
-    if (fmt_hm.had_gu)
-        basalt::kernels::hadamard_q8_1_rows(d_x_, n_tok, n_embd_, fmt_hm.had_block,
-                                            basalt::kernels::native_expert_gu_signs(fmt_hm), d_q8_, s);
+    if (f.had_gu)
+        basalt::kernels::hadamard_q8_1_rows(d_x_, n_tok, n_embd_, f.had_block,
+                                            basalt::kernels::native_expert_gu_signs(f), d_q8_, s);
     else
         basalt::kernels::quantize_q8_1_rows(d_x_, n_tok, n_embd_, d_q8_, s);
     Meta* dm = (Meta*) d_meta_;

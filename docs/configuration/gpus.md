@@ -122,7 +122,8 @@ refused at the start rather than failing at its first kernel. What such a peer d
 
 - It holds experts and computes their rows in every decode window, with the standard-CUDA kernels (Q8_1/Q2_0 and the
   GGUF i-quant rows, dp4a arithmetic) compiled for its own architecture. Where an expert sits does not change its rows.
-- It reads its experts' share of a prompt chunk, under the slower-card rule above (chunks up to 2,559 rows).
+- It reads its experts' share of a prompt chunk for MMQ formats, under the slower-card rule above (chunks up to 2,559
+  rows). Gyro experts use the primary card's FP16 prompt path.
 - It takes a share of the LM head, split by vocabulary, when its bandwidth earns more than a quarter of the rows.
 - It does not run the rest of the main card's work: the dense weights, the KV cache, the drafter, TMA and the FP4
   tensor-core expert kernels stay on the Blackwell card. An NVFP4 pack's FP4 prompt share is main-card only, and

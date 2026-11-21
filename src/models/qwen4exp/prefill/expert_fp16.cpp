@@ -13,9 +13,10 @@ using namespace detail;
 bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* blob_dev, int slot) {
     const int32_t e = order[j];
     const int q = (int) (j % DQ);
-    if (lay.native) {
+    const auto* fmt = lay.native ? &lay.fmt[(size_t) l] : nullptr;
+    if (fmt) {
         // a native pack's layer, dequantized by llama.cpp's own formulas
-        const auto& f = lay.fmt[(size_t) l];
+        const auto& f = *fmt;
         // NVFP4: the tail's FP32 scales {s_gate, s_up, s_down} go into the fp16 weights
         const float* tail = f.tail ? (const float*) (blob_dev + f.bytes - f.tail) : nullptr;
         basalt::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
@@ -29,6 +30,8 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
     const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
     m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * 1280, ne, 1280, N);
     swiglu_interleaved(m.GU + o0 * 1280, m.Hh + o0 * 640, ne, m.cs);
+    if (fmt && fmt->had_d)
+        basalt::kernels::hadamard_rows_f16(m.Hh + o0 * 640, ne, 640, fmt->had_block, down_signs, m.cs);
     m.gemm.f16(m.Hh + o0 * 640, m.dq_d[q], m.Dm + o0 * N, ne, N, 640);
     return true;
 }

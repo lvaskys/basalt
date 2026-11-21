@@ -308,7 +308,8 @@ def hadamard_text(meta: dict, layout, n_embd: int, n_ff: int):
     for l, r in enumerate(roles):
         if bool(r & 1) != bool(r & 2):
             raise ConvertError("layer %d: prism.hadamard folds only one of gate/up (they share one input)" % l)
-        bad = [t for t, on in ((layout[l][1], r & 3), (layout[l][2], r & 4)) if on and not 144 <= t <= 149]
+        _, gate, down, _, _, _, up = layout[l]
+        bad = [t for t, on in ((gate, r & 1), (up, r & 2), (down, r & 4)) if on and not 144 <= t <= 149]
         if bad:
             raise ConvertError("layer %d: a Hadamard-folded expert of type %d (the engine rotates the inputs of the "
                                "trellis types 144-149 only)" % (l, bad[0]))
@@ -360,11 +361,14 @@ class Experts:
             if any(n not in T for n in names):
                 raise ConvertError("layer %d: missing %s" % (l, ", ".join(n for n in names if n not in T)))
             ts = [T[n] for n in names]
+            gate, up, down = (t.type_id for t in ts)
+            if gate != up and (144 <= gate <= 149 or 144 <= up <= 149):
+                raise ConvertError("layer %d: trellis gate and up types must match" % l)
             if any(t.expected_bytes() is None or len(t.shape) != 3 or int(t.shape[2]) != self.n_expert for t in ts):
                 raise ConvertError("layer %d: an expert tensor is not [*, *, %d] of whole blocks" % (l, self.n_expert))
             per = [t.expected_bytes() // self.n_expert for t in ts]
             blob = sum(per)
-            self.layout.append((l, ts[0].type_id, ts[2].type_id, offset, blob, names, ts[1].type_id))
+            self.layout.append((l, gate, down, offset, blob, names, up))
             offset += blob * self.n_expert
         self.total = offset
         meta = {}
@@ -372,7 +376,7 @@ class Experts:
             for k, v in g.metadata.items():
                 meta.setdefault(k, v)
         t0 = [T[n] for n in self.layout[0][5]]
-        # `experts.hadamard`: Hadamard-folded experts (v7 layout), None for every other model
+        # `experts.hadamard`: Hadamard-folded experts (v8 layout), None for every other model
         self.hadamard = hadamard_text(meta, self.layout, int(t0[0].shape[0]), int(t0[2].shape[0]))
 
     def layout_text(self) -> bytes:

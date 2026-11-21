@@ -16,6 +16,9 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/tq_cpu.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/core/expert_source.hpp"
+#include "basalt/core/loader.hpp"
+#include "basalt/core/peer_experts.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -25,6 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -95,7 +99,56 @@ void gpu_expert(const Gpu& g, const cpu::NativeFmt& f, const float* x, int nt, s
     CK(cudaStreamSynchronize(s));
 }
 
-int check_pair(int gu, int dn, bool had, const Gpu& g, cudaStream_t s) {
+bool check_peer(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, const std::vector<float>& x,
+                const std::vector<float>& primary, const std::vector<float>& ref) {
+    namespace core = basalt::core;
+    std::ostringstream layout, hadamard;
+    layout << "# experts v8: folded test expert\n0 " << f.gu_type << ' ' << f.d_type << " 0 " << f.bytes << ' '
+           << f.up_type << '\n';
+    hadamard << "# basalt hadamard v1: prism.hadamard (sign_mode explicit)\nblock " << f.had_block << "\nlayer 0 1 1 1\n";
+    auto write_signs = [&](const float* signs, int64_t width) {
+        hadamard << "signs " << width;
+        for (int64_t i = 0; i < width; ++i) hadamard << ' ' << (int) signs[i];
+        hadamard << '\n';
+    };
+    write_signs(f.gu_signs, H);
+    write_signs(f.d_signs, FF);
+    std::string err;
+    if (!cpu::expert_layout_load_text(layout.str(), 1, 1, err, H, FF, 0.f, hadamard.str())) {
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return false;
+    }
+    struct Source final : core::ExpertSource {
+        explicit Source(const uint8_t* bytes) : data(bytes) {}
+        const uint8_t* blob(int64_t, int64_t) override { return data; }
+        const uint8_t* data;
+    } source(blob.data());
+    core::PeerExperts peer;
+    core::ExpertCache primary_cache;
+    core::LoadPlan plan;
+    core::Loader loader(1);
+    if (!peer.open(1, {{0, 0}}, primary_cache, source, 1, 1, H, FF, 128, 1, plan, err) || !loader.run(plan, err)) {
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return false;
+    }
+    float* mapped = nullptr;
+    CK(cudaHostAlloc(&mapped, x.size() * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped));
+    const int32_t ids[NT] = {0, 0, 0}, kind[NT] = {2, 2, 2};
+    const bool ran = peer.launch(0, x.data(), ids, NT, 1, kind, err, mapped) && peer.finish(mapped, err);
+    std::vector<float> output;
+    if (ran) output.assign(mapped, mapped + x.size());
+    CK(cudaFreeHost(mapped));
+    if (!ran) {
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return false;
+    }
+    const double gpu_error = rel(output, primary), ref_error = rel(output, ref);
+    std::printf("  peer launch: %lld rows, rel %.2e vs primary, %.2e vs float reference\n",
+                (long long) peer.entries(), gpu_error, ref_error);
+    return peer.entries() == NT && gpu_error < 1e-6 && ref_error < 3e-2;
+}
+
+int check_pair(int gu, int dn, bool had, const Gpu& g, cudaStream_t s, bool peer) {
     int failures = 0;
     cpu::NativeFmt f;
     std::string err;
@@ -211,6 +264,7 @@ int check_pair(int gu, int dn, bool had, const Gpu& g, cudaStream_t s) {
         const bool alone = std::memcmp(one.data(), got.data() + (NT - 1) * H, (size_t) H * 4) == 0;
         std::printf("  gpu token alone vs in a group of %d: %s\n", NT, alone ? "bitwise equal" : "DIFFER");
         if (!alone) ++failures;
+        if (peer && !check_peer(f, blob, x, got, ref)) ++failures;
     }
 
     // (d) the rotations against the CPU's, and the prompt path's dequantizer
@@ -381,6 +435,16 @@ int main(int argc, char** argv) {
         return 0;
     }
     const bool do_bench = argc > 1 && std::string(argv[1]) == "--bench";
+    const bool test_peer = argc > 1 && std::string(argv[1]) == "--peer";
+    if (test_peer) {
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2) return 77;
+        cudaDeviceProp primary{}, peer{};
+        CK(cudaGetDeviceProperties(&primary, 0));
+        CK(cudaGetDeviceProperties(&peer, 1));
+        if (primary.major != 12 || primary.minor != 0 || peer.major != 8 || (peer.minor != 0 && peer.minor != 6))
+            return 77;
+    }
     cudaStream_t s;
     CK(cudaStreamCreate(&s));
     Gpu g;
@@ -402,7 +466,8 @@ int main(int argc, char** argv) {
     }
     int failures = 0;
     for (const auto& p : pairs)
-        for (bool had : { false, true }) failures += check_pair(p[0], p[1], had, g, s);
+        for (bool had : { false, true })
+            failures += check_pair(p[0], p[1], had, g, s, test_peer && had && p[0] == 148 && p[1] == 148);
     {   // a prompt chunk's expert rows (T * K) outnumber gridDim.y: the f16 rotation of that many rows
         const int64_t rows = 70000, w = 128;
         std::vector<float> x((size_t) (rows * w)), xr;

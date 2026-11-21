@@ -1,22 +1,12 @@
 // src/kernels/cpu/hadamard.cpp - see include/basalt/kernels/cpu/hadamard.hpp.
 #include "basalt/kernels/cpu/hadamard.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <sstream>
 
 namespace basalt::kernels::cpu {
-namespace {
-HadamardSpec g_spec;
-}
-
-const HadamardSpec& hadamard_spec() { return g_spec; }
-void hadamard_set(HadamardSpec h) { g_spec = std::move(h); }
-
-const float* hadamard_signs(int width) {
-    const auto it = g_spec.signs.find(width);
-    return it == g_spec.signs.end() ? nullptr : it->second.data();
-}
 
 bool hadamard_parse(const std::string& text, int64_t n_layers, HadamardSpec& h, std::string& err) {
     static const std::string path = "experts.hadamard";
@@ -36,6 +26,7 @@ bool hadamard_parse(const std::string& text, int64_t n_layers, HadamardSpec& h, 
                     return false;
                 }
                 versioned = true;
+                h.explicit_signs = line.find("sign_mode explicit") != std::string::npos;
             }
             continue;
         }
@@ -44,7 +35,7 @@ bool hadamard_parse(const std::string& text, int64_t n_layers, HadamardSpec& h, 
         ss >> key;
         if (key == "block") {
             long long b = 0;
-            if (!(ss >> b) || b < 2 || b > 4096 || (b & (b - 1)) != 0 || h.block) {
+            if (!(ss >> b) || b < 32 || b > 1024 || (b & (b - 1)) != 0 || h.block) {
                 err = path + ": a bad or repeated block line: " + line;
                 return false;
             }
@@ -83,6 +74,10 @@ bool hadamard_parse(const std::string& text, int64_t n_layers, HadamardSpec& h, 
         }
     }
     if (!versioned || h.block == 0) { err = path + ": no version header or no block line"; return false; }
+    if (std::none_of(h.roles.begin(), h.roles.end(), [](uint8_t roles) { return roles != 0; })) {
+        err = path + ": no folded expert roles";
+        return false;
+    }
     for (const auto& [w, v] : h.signs)
         if (w % h.block) { err = path + ": sign width " + std::to_string(w) + " is not whole blocks"; return false; }
     return true;

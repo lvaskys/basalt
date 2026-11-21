@@ -10,7 +10,7 @@
 // rotated experts is refused by an engine path that cannot apply it.
 //
 // tools/convert/convert.py reads the metadata and writes the model's `experts.hadamard` section (and the expert
-// layout as v6, so an engine without the rotation refuses the model).  The format:
+// layout as v8, so an engine without the rotation refuses the model).  The format:
 //
 //   # basalt hadamard v1 ...                      (comment lines start with #)
 //   block 128                                     the rotation block (a power of two)
@@ -27,23 +27,21 @@ namespace basalt::kernels::cpu {
 
 struct HadamardSpec {
     int block = 0;                                  ///< 0: no Hadamard-folded experts
+    bool explicit_signs = false;
     std::map<int, std::vector<float>> signs;        ///< width -> +1/-1 per input value (empty: identity signs)
     std::vector<uint8_t> roles;                     ///< per layer: bit 0 gate, bit 1 up, bit 2 down
     bool any() const { return block > 0; }
     bool gu(int64_t layer) const { return block > 0 && (roles[(size_t) layer] & 3u) != 0; }
     bool down(int64_t layer) const { return block > 0 && (roles[(size_t) layer] & 4u) != 0; }
+    const float* sign_vector(int width) const {
+        const auto it = signs.find(width);
+        return it == signs.end() ? nullptr : it->second.data();
+    }
 };
 
 /// Parses the `experts.hadamard` section's text for a model of `n_layers` layers.  False with a reason when it is
 /// malformed.
 bool hadamard_parse(const std::string& text, int64_t n_layers, HadamardSpec& h, std::string& err);
-
-/// The process-wide spec (set by expert_layout_load_text; empty for a model without folded experts).
-const HadamardSpec& hadamard_spec();
-void hadamard_set(HadamardSpec h);
-/// The sign vector of `width` in the process-wide spec, or nullptr (identity signs).  The pointer stays valid
-/// until the next hadamard_set.
-const float* hadamard_signs(int width);
 
 /// In place: x[i] *= signs[i] (when signs is not null), then each block of `block` values -> H_block x / sqrt(block).
 /// `n` must be a multiple of `block`.

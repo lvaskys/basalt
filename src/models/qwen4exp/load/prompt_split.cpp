@@ -30,8 +30,11 @@ int split_plan(Context& context) {
             std::vector<double> bw;
             for (int dev : o.peer_devices) bw.push_back((size_t) dev < chosen_cards.size() ? chosen_cards[(size_t) dev].mem_gbps : 0);
             for (size_t j : basalt::program::prompt_split_order(bw)) {
+                const int dev = o.peer_devices[j];
+                if ((size_t) dev < chosen_cards.size() && !basalt::program::gpu_main_supported(chosen_cards[(size_t) dev]))
+                    continue;
                 auto st = std::make_unique<PromptStage>();
-                st->dev = o.peer_devices[j];
+                st->dev = dev;
                 st->tier_at = j;
                 st->mem_gbps = bw[j];
                 const basalt::core::OnDevice on(st->dev);
@@ -48,6 +51,7 @@ int split_plan(Context& context) {
                 pstages.push_back(std::move(st));
             }
         }
+        if (off == nullptr && pstages.empty()) off = "no peer can run the prompt layer kernels";
         if (off == nullptr && main_link_gbps <= 0) off = "a link probe failed";
         if (off == nullptr) {
             std::vector<int> devs = {0};

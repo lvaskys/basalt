@@ -95,7 +95,7 @@ void refusals() {
     check(load(layout(5, blob, ""), 2, 512, err), "a v5 layout loads" + (err.empty() ? "" : ": " + err));
     check(load(layout(3, blob, " 100 200 300 shard.gguf"), 2, 512, err),
           "columns past the fifth are ignored" + (err.empty() ? "" : ": " + err));
-    check(!load(layout(8, blob, ""), 2, 512, err) && err.find("v8") != std::string::npos, "v8 is refused");
+    check(!load(layout(9, blob, ""), 2, 512, err) && err.find("v9") != std::string::npos, "v9 is refused");
     // NVFP4: the blob carries a 16-byte FP32 scale tail after down, counted in the blob size
     basalt::kernels::cpu::NativeFmt nv;
     check(basalt::kernels::cpu::native_fmt(40, 40, 2560, 640, nv, err) && nv.tail == 16 &&
@@ -136,6 +136,32 @@ void mixed() {
               !c::native_fmt(22, 42, 2560, 640, x, err, 0.f, 8),
           "Q2_0, NVFP4 or another activation format beside a different type is refused");
 }
+
+void folded() {
+    namespace c = basalt::kernels::cpu;
+    std::string err;
+    c::NativeFmt f;
+    if (!c::native_fmt(148, 148, 2560, 640, f, err)) {
+        check(false, "TQP6 native format: " + err);
+        return;
+    }
+    const std::string text = layout(8, (int64_t) f.bytes, " 148", 2, "148 148");
+    c::NativeFmt invalid;
+    check(!c::native_fmt(148, 148, 2560, 640, invalid, err, 0.f, 149), "trellis gate and up share a type");
+    check(!c::native_fmt(148, 148, 2560, 639, invalid, err), "trellis rows must hold whole blocks");
+    const std::string identity = "# basalt hadamard v1: prism.hadamard (sign_mode identity)\nblock 128\n";
+    auto load_fold = [&](const std::string& had) { return c::expert_layout_load_text(text, 2, 2, err, 2560, 640, 0.f, had); };
+    check(load_fold(identity + "layer 0 1 1 1\nlayer 1 0 0 1\n") && c::expert_layout().fmt[0].had_gu &&
+              c::expert_layout().fmt[0].had_d && !c::expert_layout().fmt[1].had_gu && c::expert_layout().fmt[1].had_d,
+          "folded v8 records each layer's rotated roles");
+    check(!load_fold("") && err.find("no experts.hadamard") != std::string::npos, "v8 requires a Hadamard section");
+    check(!load_fold(identity) && err.find("no folded") != std::string::npos, "v8 requires a folded role");
+    check(!load_fold(identity + "layer 0 1 0 1\n") && err.find("one of gate/up") != std::string::npos,
+          "gate and up must agree on the fold");
+    check(!load_fold("# basalt hadamard v1: prism.hadamard (sign_mode explicit)\nblock 128\nlayer 0 1 1 1\n") &&
+              err.find("no sign vector") != std::string::npos,
+          "explicit signs require a vector for each folded width");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -147,6 +173,7 @@ int main(int argc, char** argv) {
     real_layouts(argv[1]);
     refusals();
     mixed();
+    folded();
     std::printf(g_fail ? "expert_layout_test: %d FAILED\n" : "expert_layout_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

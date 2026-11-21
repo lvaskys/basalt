@@ -75,8 +75,6 @@ void gu_rows_mixed(Rows rows, const NativeFmt& f, const uint8_t* blob, const voi
     }
 }
 
-}  // namespace
-
 // The trellis types are not in the vendored ggml: their geometry comes from ggml_common_tq.h, and their rows take
 // Q8_0 activations (tq_cpu.hpp).
 size_t tq_block_bytes(int type) {
@@ -91,33 +89,42 @@ size_t tq_block_bytes(int type) {
     }
 }
 
-// a weight type's row bytes, block size and activation type; false when the CPU has no dot product for it
-bool weight_geometry(int type, int64_t n, size_t& row, int64_t& blck, int& act) {
+// A weight type's bytes and weights per block, and the activation type its CPU dot product takes.
+bool weight_geometry(int type, size_t& bytes, int64_t& block, int& act) {
     if (tq_supported(type)) {
-        row = (size_t) (n / 128) * tq_block_bytes(type);
-        blck = 128;
+        bytes = tq_block_bytes(type);
+        block = 128;
         act = (int) GGML_TYPE_Q8_0;
         return true;
     }
     if (type < 0 || type >= (int) GGML_TYPE_COUNT) return false;
     const ggml_type_traits_cpu* t = traits(type);
     if (t == nullptr || t->vec_dot == nullptr) return false;
-    row = ggml_row_size((ggml_type) type, n);
-    blck = ggml_blck_size((ggml_type) type);
+    bytes = ggml_type_size((ggml_type) type);
+    block = ggml_blck_size((ggml_type) type);
     act = (int) t->vec_dot_type;
     return true;
 }
 
+}  // namespace
+
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit, int up_type) {
     if (up_type < 0) up_type = gu_type;
-    size_t gu_row = 0, d_row = 0, up_row = 0;
+    size_t gu_bytes = 0, d_bytes = 0, up_bytes = 0;
     int64_t gu_blck = 0, d_blck = 0, up_blck = 0;
     int gu_act = -1, d_act = -1, up_act = -1;
-    if (!weight_geometry(gu_type, n_embd, gu_row, gu_blck, gu_act) ||
-        !weight_geometry(up_type, n_embd, up_row, up_blck, up_act) ||
-        !weight_geometry(d_type, n_ff, d_row, d_blck, d_act)) {
+    if (!weight_geometry(gu_type, gu_bytes, gu_blck, gu_act) ||
+        !weight_geometry(up_type, up_bytes, up_blck, up_act) ||
+        !weight_geometry(d_type, d_bytes, d_blck, d_act)) {
         err = "native experts: no CPU dot product for this layer's gate, up or down type";
+        return false;
+    }
+    if (up_act != gu_act || (up_type != gu_type &&
+        (gu_type == GGML_TYPE_NVFP4 || up_type == GGML_TYPE_NVFP4 || gu_type == GGML_TYPE_Q2_0 ||
+         up_type == GGML_TYPE_Q2_0 || tq_supported(gu_type) || tq_supported(up_type)))) {
+        err = "native experts: gate type " + std::to_string(gu_type) + " and up type " + std::to_string(up_type) +
+              " cannot share one layer";
         return false;
     }
     const ggml_type_traits_cpu* ag = traits(gu_act);
@@ -126,11 +133,13 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         err = "native experts: cannot quantize an activation for this layer";
         return false;
     }
-    if (n_embd % gu_blck || n_ff % d_blck || n_embd % ggml_blck_size((ggml_type) gu_act) ||
+    if (n_embd <= 0 || n_ff <= 0 || n_embd % gu_blck || n_embd % up_blck || n_ff % d_blck ||
+        n_embd % ggml_blck_size((ggml_type) gu_act) ||
         n_ff % ggml_blck_size((ggml_type) d_act)) {
         err = "native experts: expert geometry is not whole blocks";
         return false;
     }
+    f = NativeFmt{};
     f.gu_type = gu_type;
     f.d_type = d_type;
     f.gu_act = gu_act;
@@ -139,9 +148,9 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     f.n_ff = n_ff;
     f.swiglu_limit = swiglu_limit;
     f.up_type = up_type;
-    f.gu_row = gu_row;
-    f.up_row = up_row;
-    f.d_row = d_row;
+    f.gu_row = (size_t) (n_embd / gu_blck) * gu_bytes;
+    f.up_row = (size_t) (n_embd / up_blck) * up_bytes;
+    f.d_row = (size_t) (n_ff / d_blck) * d_bytes;
     f.up_off = f.gu_row * (size_t) n_ff;
     f.down_off = f.up_off + f.up_row * (size_t) n_ff;
     f.bytes = f.down_off + f.d_row * (size_t) n_embd;
