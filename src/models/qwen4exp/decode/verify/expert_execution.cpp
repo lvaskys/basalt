@@ -15,8 +15,9 @@ namespace basalt::core {
 using namespace verify_detail;
 
 // The device-planned tail's window start: residency tables, the flag words, and the peer card's persistent window.
-bool Verifier::dm_begin(std::string& err, DecodeGaps* gm) {
+bool Verifier::dm_begin(std::string& err, DecodeGaps* gm, bool batch) {
     if (!dm_sync(err)) return false;
+    if ((batch || dm_->stage_decode) && !dm_stage_places(err)) return false;
     decode_events().stamp(4);
     if (gm) gm->mark(13);
     *(volatile uint32_t*) (dm_->h_w + 0) = 0;
@@ -47,7 +48,7 @@ bool Verifier::dm_begin(std::string& err, DecodeGaps* gm) {
             pa.mx_m = gs_h_x_; pa.mixl = gs_mixl_; pa.part_m = gs_h_part_;
         }
         if (!basalt::kernels::dec_moe_zero_words(dm_->parr, 16, dm_->ps) ||
-            !basalt::kernels::dec_moe_peer_launch(pa, dm_->pblocks, dm_->ps, dm_->pq2)) {
+            !basalt::kernels::dec_moe_peer_launch(pa, dm_->pblocks, dm_->ps, dm_->peer_kernel)) {
             err = "verify: the peer window did not launch";
             return false;
         }
@@ -65,7 +66,7 @@ bool Verifier::dm_begin(std::string& err, DecodeGaps* gm) {
         pa.steps = (int) dm_->rings; pa.scratch = x.pscr; pa.arrive = x.parr; pa.diag_m = x.h_w + 32;
         pa.rq = x.rq; pa.rs = x.rs;
         if (!basalt::kernels::dec_moe_zero_words(x.parr, 16, x.ps) ||
-            !basalt::kernels::dec_moe_peer_launch(pa, x.pblocks, x.ps, dm_->pq2)) {
+            !basalt::kernels::dec_moe_peer_launch(pa, x.pblocks, x.ps, dm_->peer_kernel)) {
             err = "verify: a further peer's window did not launch";
             return false;
         }

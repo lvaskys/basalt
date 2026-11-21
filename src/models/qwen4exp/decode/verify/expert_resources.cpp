@@ -36,9 +36,24 @@ bool Verifier::dm_init(std::string& err) {
     else if (all_resident_) why = "every expert is resident";
     else if (hits_.h_res == nullptr) why = "no host residency table";
     else if ((int64_t) max_t_ * ss_->k > kDmCap) why = "the window is too large";
+    const bool trellis = why == nullptr && dec_moe_peer_kernel(lay.fmt.front().gu_type) == DmPeerKernel::Trellis;
+    DmPeerKernel peer_kernel = trellis ? DmPeerKernel::Trellis : DmPeerKernel::Standard;
+    bool folded_gu = false;
     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
         const auto& f = lay.fmt[(size_t) l];
-        if (!dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)) why = "an expert format the kernels do not cover";
+        const DmPeerKernel kernel = dec_moe_peer_kernel(f.gu_type);
+        if (!dec_moe_formats_ok(f) || trellis != (kernel == DmPeerKernel::Trellis))
+            why = "an expert format the kernels do not cover";
+        if (kernel == DmPeerKernel::Q2) peer_kernel = kernel;
+        folded_gu |= f.had_gu;
+    }
+    if (why == nullptr && trellis) {
+        if (peer_ == nullptr || !peer_->valid()) {
+            why = "single-card trellis decode uses the host planner";
+        } else {
+            const OnDevice on(peer_->device());
+            if (dec_moe_peer_blocks(peer_kernel) == 0) why = "the peer cannot launch the trellis expert kernel";
+        }
     }
     if (why != nullptr) {
         basalt::log::warn("basalt verify", "the device-planned MoE tail is off: %s", why);
@@ -50,6 +65,7 @@ bool Verifier::dm_init(std::string& err) {
     }
     DecMoe* d = new DecMoe;
     dm_ = d;
+    d->peer_kernel = peer_kernel;
     const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = max_t_, K = ss_->k;
     d->rings = le_ - lb_;
     d->x_stride = (size_t) (T * N);
@@ -99,8 +115,8 @@ bool Verifier::dm_init(std::string& err) {
         cudaGetLastError();
         d->pin = nullptr;
     }
-    // the warm-ups' predictors, quantized once: every layer's router in int8 for the peer's, in 4-bit for the CPU pool's
-    const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 &&
+    // The warm-ups predict from the ring's q8_1 rows with the original router, which expects unrotated inputs.
+    const bool cpu_warm = !folded_gu && warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 &&
                           std::all_of(lay.fmt.begin(), lay.fmt.end(), [&](const basalt::kernels::cpu::NativeFmt& f) {
                               return f.bytes == lay.fmt[0].bytes && f.down_off == lay.fmt[0].down_off;
                           });
@@ -109,20 +125,22 @@ bool Verifier::dm_init(std::string& err) {
     std::vector<uint8_t> rq4_h;
     std::vector<float> rs4_h;
     const bool peer_on = peer_ != nullptr && peer_->valid();
-    const bool codes_ok = (cpu_warm || peer_on) &&
+    const bool codes_ok = !folded_gu && (cpu_warm || peer_on) &&
                           router_codes(*wt_, g, peer_on ? &rq_h : nullptr, peer_on ? &rs_h : nullptr,
                                        cpu_warm ? &rq4_h : nullptr, cpu_warm ? &rs4_h : nullptr);
     const bool router_ok = peer_on && codes_ok;
     if (peer_ != nullptr && peer_->valid()) {
+        // The full layout resolves the down signs on the card that will consume them.
+        auto peer_layouts = [&] {
+            std::vector<NativeExpertLayout> layouts;
+            layouts.reserve(lay.fmt.size());
+            for (const auto& f : lay.fmt) layouts.push_back(native_expert_layout(f));
+            return layouts;
+        };
         const OnDevice on(peer_->device());
         d->pdev = peer_->device();
-        std::vector<NativeExpertLayout> ls((size_t) g.n_layers);
-        for (int64_t l = 0; l < g.n_layers; ++l) {
-            const auto& f = lay.fmt[(size_t) l];
-            ls[(size_t) l] = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
-            d->pq2 |= f.gu_type == 42;
-        }
-        d->pblocks = dec_moe_peer_blocks(d->pq2);
+        const auto ls = peer_layouts();
+        d->pblocks = dec_moe_peer_blocks(d->peer_kernel);
         ok = d->pblocks > 0 && cudaStreamCreateWithFlags(&d->ps, cudaStreamNonBlocking) == cudaSuccess &&
              basalt::kernels::dec_moe_table_load(d->ps) &&
              cudaMalloc((void**) &d->ptab, (size_t) LE * 8) == cudaSuccess &&
@@ -136,7 +154,7 @@ bool Verifier::dm_init(std::string& err) {
         for (size_t i = 0; i < d->rows_words; ++i) ((volatile uint32_t*) d->h_rows)[i] = basalt::kernels::dec_moe_tag_word();
         if (!ok) { err = "verify: device-planned MoE peer buffers"; return false; }
         d->shadow1.assign((size_t) LE, INT32_MIN);
-        if (!router_ok || !warm_router(rq_h, rs_h, &d->rq, &d->rs))
+        if (!folded_gu && (!router_ok || !warm_router(rq_h, rs_h, &d->rq, &d->rs)))
             basalt::log::warn("basalt verify", "the peer's L2 warm-up is off (a router the predictor does not cover)");
         // further peers: a window, ring and doorbell each; cards that hold several peers split their blocks
         std::vector<int> devs = {d->pdev};
@@ -164,13 +182,14 @@ bool Verifier::dm_init(std::string& err) {
             }
             {
                 const OnDevice onx(x.dev);
-                x.pblocks = std::max(1, dec_moe_peer_blocks(d->pq2) / sharing(x.dev));
+                const auto xls = peer_layouts();
+                x.pblocks = std::max(1, dec_moe_peer_blocks(d->peer_kernel) / sharing(x.dev));
                 ok = ok && cudaStreamCreateWithFlags(&x.ps, cudaStreamNonBlocking) == cudaSuccess &&
                      basalt::kernels::dec_moe_table_load(x.ps) &&
                      cudaMalloc((void**) &x.ptab, (size_t) LE * 8) == cudaSuccess &&
                      cudaMemset(x.ptab, 0, (size_t) LE * 8) == cudaSuccess &&
-                     cudaMalloc((void**) &x.lay, ls.size() * sizeof(NativeExpertLayout)) == cudaSuccess &&
-                     cudaMemcpy(x.lay, ls.data(), ls.size() * sizeof(NativeExpertLayout), cudaMemcpyHostToDevice) == cudaSuccess &&
+                     cudaMalloc((void**) &x.lay, xls.size() * sizeof(NativeExpertLayout)) == cudaSuccess &&
+                     cudaMemcpy(x.lay, xls.data(), xls.size() * sizeof(NativeExpertLayout), cudaMemcpyHostToDevice) == cudaSuccess &&
                      cudaMalloc(&x.pscr, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
                      cudaMemset(x.pscr, 0, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
                      cudaMalloc((void**) &x.parr, 64) == cudaSuccess;
@@ -182,7 +201,7 @@ bool Verifier::dm_init(std::string& err) {
     }
     if (d->pdev >= 0) {
         hs_init();
-        gs_init();
+        if (!trellis) gs_init();   // the trellis peer kernel serves the expert rings only
     }
     if (cpu_warm && codes_ok) {
         CpuWarm* w = new CpuWarm;
@@ -194,15 +213,14 @@ bool Verifier::dm_init(std::string& err) {
         w->logits.assign((size_t) kVerifyMaxT * g.n_expert, 0.0f);
         d->warm = w;
     }
-    // The staged share: on one card, a batch window's layer with enough CPU misses sends some of them to CUDA0, copied
-    // over PCIe from their RAM copies into staging while the pool reads the rest.  An expert without a mapped RAM copy
-    // is never staged; the addresses are read again before a batch window when the source's places moved (a swap).
-    // The count staged for m misses balances the pool's time for the rest against the copy's, both reading host
-    // memory at once.
-    bool stage = d->pdev < 0 && d->xp.empty() && lb_ == 0 && le_ == g.n_layers && hand_in_ == nullptr &&
-                 warm_src_ != nullptr && staging_ != nullptr && warm_src_->pcie_layer(0) && lay.fmt[0].bytes % 16 == 0;
-    for (int64_t l = 1; stage && l < g.n_layers; ++l) stage = lay.fmt[(size_t) l].bytes == lay.fmt[0].bytes;
-    const int64_t blob = (int64_t) lay.fmt[0].bytes, stride = dec_moe_stage_stride(blob);
+    // While the pool reads the remaining CPU misses, CUDA0 stages a share from mapped RAM. Trellis decode keeps
+    // the host planner's PCIe fraction, including when a peer is active. The stride fits every layer's blob.
+    const bool stage_decode = trellis && stage_pcie_num_ > 0;
+    bool stage = (stage_decode || (d->pdev < 0 && d->xp.empty())) && lb_ == 0 && le_ == g.n_layers && hand_in_ == nullptr &&
+                 warm_src_ != nullptr && staging_ != nullptr && warm_src_->pcie_layer(0);
+    for (const auto& f : lay.fmt) stage = stage && f.bytes % 16 == 0 && (stage_decode || f.bytes == lay.fmt[0].bytes);
+    const int64_t blob = (int64_t) (stage_decode ? lay.max_blob : lay.fmt[0].bytes);
+    const int64_t stride = dec_moe_stage_stride(blob);
     const int stage_slots =
         (int) std::min<int64_t>(kDmStageMax, (int64_t) (kStagingBlobs * (int64_t) lay.max_blob) / stride);
     if (stage && stage_slots >= 1) {
@@ -212,6 +230,10 @@ bool Verifier::dm_init(std::string& err) {
         const double cpu_us = (double) blob / kPoolBytesPerUs, link_us = (double) blob / kLinkBytesPerUs;
         std::vector<int32_t> kt((size_t) kDmCap + 1, 0);
         for (int m = 1; m <= kDmCap; ++m) {
+            if (stage_decode) {
+                kt[(size_t) m] = std::min(stage_slots, (m * stage_pcie_num_) >> 8);
+                continue;
+            }
             double best = kPoolFixUs + m * cpu_us;
             for (int k = 1; k <= std::min(m, stage_slots); ++k) {
                 const double t = std::max(kPoolFixUs + (m - k) * cpu_us, kStageFixUs + k * link_us);
@@ -230,7 +252,8 @@ bool Verifier::dm_init(std::string& err) {
                    cudaEventCreateWithFlags(&d->st_join, cudaEventDisableTiming) == cudaSuccess;
         if (!sok) { err = "verify: the staged share's buffers"; return false; }
         std::memset(d->stage_host, 0, (size_t) LE * 8);
-        d->stage_gen = warm_src_->places_generation() + 1;   // read at the first batch window
+        d->stage_gen = warm_src_->places_generation() + 1;   // read at the first window that stages experts
+        d->stage_decode = stage_decode;
         d->stage_stride = stride;
         d->stage_blocks = 8;
         d->stage_min = 1;

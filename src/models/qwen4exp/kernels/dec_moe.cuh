@@ -146,7 +146,7 @@ __device__ __forceinline__ void dm_group_keys(const int32_t* s_key, int n, int t
     rank_out = rank;
 }
 
-// The staged share (a card without peers): of the layer's distinct CPU misses (an entry of kind -1 that is its expert's
+// The staged share: of the layer's distinct CPU misses (an entry of kind -1 that is its expert's
 // first such entry), the last stage_k[m] in routing order whose blob has a host-RAM address go to kind 1 with every
 // entry of theirs (m: the layer's distinct CPU misses).  Every thread of the block calls it; q is kDmCap words of
 // block scratch.  The ring's kinds and the staged copy (dm_stage_kernel) make the same split from the same ids and
@@ -783,6 +783,12 @@ template<int TG> int dm_glue1_blocks() {
 // rows per down work item: native_down_multi_kernel's block rows at n_ff == 640
 template<int TD> __host__ __device__ constexpr int dm_down_rows() { return kDown40<TD> ? 32 : TD == 42 ? 16 : 8; }
 
+// Each CTA holds one or more complete Sylvester blocks. Keep the scale's rounding identical to the grouped kernels'.
+__device__ __forceinline__ float dm_hadamard(float value, float* scratch, int block, int tid, float scale) {
+    const int lane = tid & (block - 1);
+    return __fmul_rn(hadamard_block_sm(value, scratch + tid - lane, lane, block), scale);
+}
+
 // The SwiGLU product and its q8_1 blocks for entries [e0, e1) into shared memory (swiglu_q8_1_entries_kernel's values).
 __device__ __forceinline__ void dm_swiglu_q8(const float* __restrict__ gate, const float* __restrict__ up, int e0,
                                              int e1, int n_ff, block_q8_1* s_hq, int tid) {
@@ -792,6 +798,26 @@ __device__ __forceinline__ void dm_swiglu_q8(const float* __restrict__ gate, con
         const float g = __ldcg(gate + base + i);   // written by other blocks of this launch
         const float h = __fmul_rn(g / (1.0f + __expf(-g)), __ldcg(up + base + i));
         q8_1_store(h, s_hq, i);
+    }
+}
+
+// The down input of a folded expert. The last pass can contain an unused Sylvester block; its threads still join
+// the butterflies' barriers. The group's output scratch is free until the down dots start.
+__device__ __forceinline__ void dm_swiglu_hadamard_q8(const float* gate, const float* up, int e0, int e1,
+                                                      const NativeExpertLayout& L, block_q8_1* hq, float* scratch, int tid) {
+    const int ff = (int) L.n_ff, nv = (e1 - e0) * ff;
+    const size_t base = (size_t) e0 * ff;
+    const float scale = __fdiv_rn(1.0f, __fsqrt_rn((float) L.had_block));
+    for (int row = 0; row < nv; row += kDmThreads) {
+        const int i = row + tid;
+        float h = 0.0f;
+        if (i < nv) {
+            const float g = __ldcg(gate + base + i);
+            h = __fmul_rn(g / (1.0f + __expf(-g)), __ldcg(up + base + i));
+            if (L.d_signs != nullptr) h *= L.d_signs[i % ff];
+        }
+        const float v = dm_hadamard(h, scratch, L.had_block, tid, scale);
+        if (i < nv) q8_1_store(v, hq, i);
     }
 }
 
@@ -1042,7 +1068,14 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
             }
             __syncthreads();
             if (sm.stop) return;
-            dm_swiglu_q8(gate, up, e0, e1, (int) L.n_ff, sm.hq, tid);
+            if constexpr (kTq<TD>) {
+                if (L.had_block > 0)
+                    dm_swiglu_hadamard_q8(gate, up, e0, e1, L, sm.hq, sm.out, tid);
+                else
+                    dm_swiglu_q8(gate, up, e0, e1, (int) L.n_ff, sm.hq, tid);
+            } else {
+                dm_swiglu_q8(gate, up, e0, e1, (int) L.n_ff, sm.hq, tid);
+            }
             g_staged = g;
             __syncthreads();
         }
@@ -1070,6 +1103,19 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
     X(40, 40) X(12, 7) X(12, 8) X(13, 8) X(14, 8) X(8, 8) X(21, 8) X(23, 8)   // IQ3_S / IQ4_XS gate/up, Q8_0 down
 // the mixed gate/up layers (GU_MIX) as (gate, up, down)
 #define DM_MIX(X) X(22, 16, 42)
+
+// The Gyro packs use one trellis format for gate, up and down in a layer.
+#define DM_TRELLIS(X) X(144) X(147) X(148) X(149)
+
+__device__ void dm_experts_trellis(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,
+                                   float* out, unsigned int* done, int b, int nb, const DmWatch* watch = nullptr) {
+    switch (L.gu_type) {
+#define DM_TRELLIS_CASE(T) case T: dm_experts<T, T>(sm, xq, L, gate, up, out, done, b, nb, false, watch); break;
+        DM_TRELLIS(DM_TRELLIS_CASE)
+#undef DM_TRELLIS_CASE
+        default: break;
+    }
+}
 
 template<bool Q2 = false>
 __device__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,

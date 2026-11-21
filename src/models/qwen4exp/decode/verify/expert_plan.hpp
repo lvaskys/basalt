@@ -59,7 +59,7 @@ struct DecMoe {
     int pblocks = 0;
     int8_t* rq = nullptr;   ///< the warm-up's predictor: every layer's router in int8, one scale per 32 values (rs)
     float* rs = nullptr;
-    bool pq2 = false;   // a layer's gate/up is Q2_0: the peer kernel's Q2_0 build
+    basalt::kernels::DmPeerKernel peer_kernel = basalt::kernels::DmPeerKernel::Standard;
     bool peer_live = false;                  ///< a peer window was launched and not yet waited for
     /// a further peer card: its own residency, ring, doorbell and done word ([0], [16], [32] of h_w as the first's)
     /// and its own persistent window; the FFN input's q8_1 rows and the rows it writes are the first peer's.  With
@@ -93,6 +93,7 @@ struct DecMoe {
     int64_t stage_stride = 0;
     int stage_blocks = 0;
     int stage_min = 0;   // the fewest distinct CPU misses a layer stages a share of
+    bool stage_decode = false;   // regular verify windows use staging as well as batch windows
     // pinned staging of the residency uploads: the copies take their source from here, so the call does
     // not wait for the stream; a ring of slots, each reused only after the window's stream sync
     uint8_t* pin = nullptr;

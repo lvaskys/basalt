@@ -44,8 +44,10 @@ ggml's `vec_dot_type` (Q8_K per 256 for i-quant gate/up, Q8_0 for down). They ro
 which experts sit where changes the last bits. Pin `--adapt-swaps 0 --peer-adapt-swaps 0` for identity checks.
 
 Folded Gyro experts use `experts.hadamard` to transform both inputs in FP32 before activation quantization. Gate and up
-share the rotation of the routed activation. The down projection rotates the SwiGLU output. The host plans the decode
-experts for these formats, including the experts computed by an Ampere peer.
+share the rotation of the routed activation. The down projection rotates the SwiGLU output. With a peer card, the
+device-planned tail supports TQ2_T, TQP5, TQP6 and TQP7 when gate, up and down use the same format within a layer. The
+router publishes rotated activations for the GPU experts and FP32 inputs for the CPU pool, which applies its own rotation. CUDA0 can
+stage a share of the RAM misses over PCIe while a persistent kernel runs the peer's experts, including on Ampere.
 
 ### Prefill
 

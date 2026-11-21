@@ -118,7 +118,16 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         void* xq = plan ? a.xq : a.xq_pub;
         if (i < nv) {   // n_embd is a multiple of 256: whole warps
             const float xi = a.x[i];
-            if (plan || npeers > 0 || a.rows) q8_1_store(xi, (block_q8_1*) xq, i);
+            if (plan || npeers > 0 || a.rows) {
+                float v = xi;
+                if (a.had_block > 0) {
+                    __shared__ float scratch[kDmThreads];
+                    if (a.gu_signs != nullptr) v *= a.gu_signs[i % a.n_embd];
+                    const float scale = __fdiv_rn(1.0f, __fsqrt_rn((float) a.had_block));
+                    v = dm_hadamard(v, scratch, a.had_block, tid, scale);
+                }
+                q8_1_store(v, (block_q8_1*) xq, i);
+            }
             if (pub && s_ncpu > 0) a.x_m[i] = xi;
         }
         if (plan && a.sh_gw != nullptr) {   // the shared expert's gate: this block's 256 products, warps summed in order
@@ -165,8 +174,8 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
     }
 }
 
-// The staged share's copy and plan (dec_moe_stage): every block derives the layer's kinds (the ring's on a card without
-// peers) and the split, then copies its part of each staged blob from host RAM into its staging slot, whole 128-byte
+// The staged share's copy and plan (dec_moe_stage): every block derives the layer's kinds and the split, then copies
+// its part of each staged blob from host RAM into its staging slot, whole 128-byte
 // lines (a blob starts 16-byte aligned: its first line holds the bytes before it); block 0 writes the staged groups.
 constexpr int kDmStageUnroll = 4;
 __global__ void __launch_bounds__(kDmThreads) dm_stage_kernel(DmRouteArgs a, uint8_t* staging, long long stride,
@@ -182,7 +191,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_stage_kernel(DmRouteArgs a, uin
         const int32_t e = s_ids[tid];
         bool ok = e >= 0 && e < a.n_expert;
         for (int j = tid - tid % a.k; ok && j < tid; ++j) ok = s_ids[j] != e;
-        s_kind[tid] = ok && a.res0[e] >= 0 ? 0 : -1;
+        s_kind[tid] = ok ? dm_tier(a, e) : -1;
     }
     __syncthreads();
     dm_stage_split(a, s_ids, s_kind, n, tid, s_first);
@@ -238,6 +247,7 @@ __global__ void dm_wait_kernel(const DmPlan* plan, const volatile uint32_t* peer
 }
 
 // the tests: the work items over given groups, without rings (one launch)
+template<bool TRELLIS = false>
 __global__ void __launch_bounds__(kDmThreads) dm_test_kernel(NativeExpertLayout L, const unsigned long long* grp_ptr,
                                                               const int32_t* start, int n_groups, const int32_t* tok,
                                                               const int32_t* dst, const block_q8_1* xq, float* gate,
@@ -253,7 +263,10 @@ __global__ void __launch_bounds__(kDmThreads) dm_test_kernel(NativeExpertLayout 
         sm.dst[i] = dst[i];
     }
     __syncthreads();
-    dm_experts_any(sm, xq, L, gate, up, out, sync + 1, blockIdx.x, gridDim.x, gu2);
+    if constexpr (TRELLIS)
+        dm_experts_trellis(sm, xq, L, gate, up, out, sync + 1, blockIdx.x, gridDim.x);
+    else
+        dm_experts_any(sm, xq, L, gate, up, out, sync + 1, blockIdx.x, gridDim.x, gu2);
     if (dm_arrive(sync, gridDim.x, sync + 1, n_groups)) sync[0] = 0u;
 }
 

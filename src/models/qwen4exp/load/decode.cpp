@@ -72,7 +72,8 @@ int decode(Context& context) {
         vh.blob = thits.blob;
         vh.slot_off = xcache.slot_offsets();   // the device plan's pointers
         vh.n_slots = xcache.slots();
-        ver.set_cpu_warm(drive.d.pool, drive.d.src);
+        drive.d.pcie_num = std::clamp((int) (o.pcie_frac * 256.0 + 0.5), 0, 256);
+        ver.set_cpu_experts(drive.d.pool, drive.d.src, drive.d.pcie_num);
         ver.set_route_tail_skip(o.route_tail_skip);
         ver.set_route_prior(o.route_prior);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
@@ -85,9 +86,6 @@ int decode(Context& context) {
         ver.set_sampling(sp);   // the CLI's own sampling; no penalties here
         if (use_mtp) mtp.begin_request(o.tokens.data(), (int64_t) o.tokens.size());
         drive.d.plan = ver.plan_sink();
-        drive.d.pcie_num = (int) (o.pcie_frac * 256.0 + 0.5);
-        if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
-        if (drive.d.pcie_num > 256) drive.d.pcie_num = 256;
         const int64_t pcie0 = drive.d.pcie_experts;
         // CS-T: the file tier since the decode began (the prompt path's copies are before this)
         const int64_t files0 = src.file_reads(), ram0 = src.ram_reads();

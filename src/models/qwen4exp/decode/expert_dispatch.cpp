@@ -115,7 +115,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // the device planned the layer; only its CPU entries are the pool's
     const bool ext = d.plan != nullptr && d.plan->ext_kind != nullptr && n <= kMaxWindowEntries;
     if (ext) {
-        for (int64_t i = 0; i < n; ++i) kind[i] = d.plan->ext_kind[i];
+        int32_t staged[kMaxWindowEntries];
+        int nstaged = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            kind[i] = d.plan->ext_kind[i];
+            if (kind[i] == 1 && std::find(staged, staged + nstaged, ids[i]) == staged + nstaged)
+                staged[nstaged++] = ids[i];
+        }
+        d.pcie_experts += nstaged;
     } else if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
         int nd = 0, nmiss = 0;

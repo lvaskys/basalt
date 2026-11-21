@@ -8,7 +8,7 @@
 // layer has entries there; the combine reads every row from where its tier left it.
 //
 // Every row is computed by the same arithmetic as the grouped kernels it replaces (native_expert_grouped), so a
-// tier gives the same bits as before; only the PCIe share is gone (those entries go to the CPU pool).
+// tier gives the same bits as before. A staged share can also copy mapped CPU misses over PCIe for CUDA0 to compute.
 #pragma once
 
 #include "basalt/kernels/gdn_window.hpp"
@@ -61,6 +61,8 @@ struct DmRouteArgs {
     long long blob = 0;
     DmPlan* plan = nullptr;          ///< device
     void* xq = nullptr;              ///< device: n_tok q8_1 rows (block_q8_1, n_embd / 32 per row)
+    int had_block = 0;              ///< rotate gate/up inputs in blocks before quantizing them; 0 leaves them raw
+    const float* gu_signs = nullptr; ///< device: optional signs for the gate/up rotation
     DmRing* ring_m = nullptr;        ///< mapped: this ring's header
     float* x_m = nullptr;            ///< mapped: this ring's FFN input (written when the CPU has entries)
     void* xq_m = nullptr;            ///< mapped: this ring's q8_1 rows (written when the peer has entries, or `rows`)
@@ -91,7 +93,7 @@ struct DmRouteArgs {
     /// for the layer's next window
     unsigned int* pub_ctr = nullptr;
     unsigned int pub_target = 0;
-    /// the staged share (a card without peers): this layer's [n_expert] host-RAM blob address (device alias) or 0,
+    /// the staged share: this layer's [n_expert] host-RAM blob address (device alias) or 0,
     /// and per count of the layer's distinct CPU misses the staged ones (kDmCap + 1 entries, device); null: none
     const unsigned long long* stage_src = nullptr;
     const int32_t* stage_k = nullptr;
@@ -200,13 +202,16 @@ constexpr int kDmDiagWords = 16;
 /// The abort record in words (empty when diag[0] is 0).
 std::string dec_moe_peer_diag(const uint32_t* diag);
 size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff);
-/// Blocks the peer kernel runs with on the current device (all co-resident); 0 when it cannot run there.  q2: the
-/// kernel for a model with Q2_0 gate/up layers.
-int dec_moe_peer_blocks(bool q2 = false);
+enum class DmPeerKernel { Standard, Q2, Trellis };
+/// The peer kernel that covers a gate/up format. Q2 also handles the standard formats.
+DmPeerKernel dec_moe_peer_kernel(int gu_type);
+/// Blocks the peer kernel runs with on the current device (all co-resident); 0 when it cannot run there.
+int dec_moe_peer_blocks(DmPeerKernel kernel = DmPeerKernel::Standard);
 /// Whether the persistent kernels cover this layer's expert formats (`up_type`: the up rows' type, -1 for gu_type's).
 bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type = -1);
+bool dec_moe_formats_ok(const cpu::NativeFmt& f);
 /// Launches the peer window (cooperative) on `stream` of the current device; false on a launch error.
-bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2 = false);
+bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, DmPeerKernel kernel = DmPeerKernel::Standard);
 /// Entries one dec_moe_table_put launch carries in its arguments.
 constexpr int kDmTablePutMax = 320;
 /// Changes to a device table of blob addresses: tab[idx[i]] = val[i] for i < n.

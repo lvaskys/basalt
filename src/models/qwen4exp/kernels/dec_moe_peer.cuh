@@ -17,7 +17,8 @@ union DmPeerShared {
 // the window (a record in diag_m, done_m past every ring) and the kernel exits.
 // Q2: Q2_0 gate/up rows two a warp as well (a build of its own, so the other formats' kernel stays as it was)
 // MIX: the GDN mixer split's item (a build of its own, so the window without the split keeps its kernel)
-template<bool Q2, bool MIX>
+// TRELLIS: the Gyro formats, with folded down inputs where specified by the layer.
+template<bool Q2, bool MIX, bool TRELLIS = false>
 __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
     __shared__ DmPeerShared su;
     DmShared& sm = su.d;
@@ -216,7 +217,10 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
         if (big && tid == 0) dm_abort(w, &sm, 2u, 0u, -1, 0u, 0u);
         stamp(s, 2);
         if (!bad && !big) {
-            dm_experts_any<Q2>(sm, xq, a.lay[layer], gate, up, a.rows_m, done, blockIdx.x, nb, a.gu2 != 0, &w);
+            if constexpr (TRELLIS)
+                dm_experts_trellis(sm, xq, a.lay[layer], gate, up, a.rows_m, done, blockIdx.x, nb, &w);
+            else
+                dm_experts_any<Q2>(sm, xq, a.lay[layer], gate, up, a.rows_m, done, blockIdx.x, nb, a.gu2 != 0, &w);
         }
         stamp(s, 3);
         __threadfence_system();

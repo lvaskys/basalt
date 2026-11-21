@@ -3,11 +3,15 @@
 
 namespace basalt::kernels {
 
+static bool dm_hadamard_block_ok(int block) {
+    return block >= 32 && block <= kDmThreads && (block & (block - 1)) == 0;
+}
+
 int dec_moe_route_blocks(int n_tok, int n_embd) { return 1 + (n_tok * n_embd + kDmThreads - 1) / kDmThreads; }
 
 void dec_moe_route(const DmRouteArgs& a, void* stream) {
-    if (a.n_tok * a.k > kDmCap || a.n_embd % kDmThreads != 0) {
-        basalt::log::error("basalt", "dec_moe_route: %d entries / n_embd %d", a.n_tok * a.k, a.n_embd);
+    if (a.n_tok * a.k > kDmCap || a.n_embd % kDmThreads != 0 || (a.had_block != 0 && !dm_hadamard_block_ok(a.had_block))) {
+        basalt::log::error("basalt", "dec_moe_route: %d entries / n_embd %d / Hadamard block %d", a.n_tok * a.k, a.n_embd, a.had_block);
         std::exit(1);
     }
     const dim3 grid((unsigned) dec_moe_route_blocks(a.n_tok, a.n_embd));
@@ -28,6 +32,7 @@ void dec_moe_stage(const DmRouteArgs& a, uint8_t* staging, int64_t stride, int64
 }
 
 bool dec_moe_glue_ok(const NativeExpertLayout& L) {
+    if (L.had_block != 0) return false;
     bool tg = L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 ||
               L.gu_type == 23 || L.gu_type == 42;
     if (L.up_type != L.gu_type) {
@@ -250,7 +255,20 @@ std::string dec_moe_peer_diag(const uint32_t* d) {
     return b;
 }
 
+DmPeerKernel dec_moe_peer_kernel(int gu_type) {
+    switch (gu_type) {
+#define DM_TRELLIS_KIND(T) case T: return DmPeerKernel::Trellis;
+        DM_TRELLIS(DM_TRELLIS_KIND)
+#undef DM_TRELLIS_KIND
+        case 42: return DmPeerKernel::Q2;
+        default: return DmPeerKernel::Standard;
+    }
+}
+
 bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) {
+    if (dec_moe_peer_kernel(gu_type) == DmPeerKernel::Trellis)
+        return gu_type == d_type && (up_type < 0 || up_type == gu_type) && n_ff == 640 && n_embd > 0 &&
+               n_embd % kDmThreads == 0 && !iq_old_kernels() && !native_grouped_v1();
     if (up_type >= 0 && up_type != gu_type) {
         bool mix = false;
         switch ((gu_type * 100 + up_type) * 100 + d_type) {
@@ -284,16 +302,24 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
     return pair && gu && d && n_ff == 640 && n_embd % 256 == 0 && !iq_old_kernels() && !native_grouped_v1();
 }
 
-static const void* dm_peer_fn(bool q2, bool mix = false) {
-    if (mix) return q2 ? dm_peer_fn_q1_m1() : dm_peer_fn_q0_m1();
-    return q2 ? dm_peer_fn_q1_m0() : dm_peer_fn_q0_m0();
+bool dec_moe_formats_ok(const cpu::NativeFmt& f) {
+    if (!dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type) || f.swiglu_limit > 0.0f) return false;
+    if (!f.had_gu && !f.had_d) return true;
+    return dec_moe_peer_kernel(f.gu_type) == DmPeerKernel::Trellis && dm_hadamard_block_ok(f.had_block) &&
+           (!f.had_gu || f.n_embd % f.had_block == 0) && (!f.had_d || f.n_ff % f.had_block == 0);
 }
 
-int dec_moe_peer_blocks(bool q2) {
+static const void* dm_peer_fn(DmPeerKernel kernel, bool mix = false) {
+    if (kernel == DmPeerKernel::Trellis) return dm_peer_fn_trellis();
+    if (mix) return kernel == DmPeerKernel::Q2 ? dm_peer_fn_q1_m1() : dm_peer_fn_q0_m1();
+    return kernel == DmPeerKernel::Q2 ? dm_peer_fn_q1_m0() : dm_peer_fn_q0_m0();
+}
+
+int dec_moe_peer_blocks(DmPeerKernel kernel) {
     int dev = 0, sms = 0, coop = 0, per = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev) != cudaSuccess ||
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_peer_fn(q2), kDmThreads, 0) != cudaSuccess) {
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_peer_fn(kernel), kDmThreads, 0) != cudaSuccess) {
         cudaGetLastError();
         return 0;
     }
@@ -301,11 +327,12 @@ int dec_moe_peer_blocks(bool q2) {
     return sms * per;
 }
 
-bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2) {
+bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, DmPeerKernel kernel) {
+    if (kernel == DmPeerKernel::Trellis && a.mixl != nullptr) return false;
     DmPeerArgs args = a;
     args.gu2 = 1;
     void* params[] = {&args};
-    const cudaError_t e = cudaLaunchCooperativeKernel(dm_peer_fn(q2, a.mixl != nullptr),
+    const cudaError_t e = cudaLaunchCooperativeKernel(dm_peer_fn(kernel, a.mixl != nullptr),
                                                       dim3((unsigned) blocks),
                                                       dim3(kDmThreads), params, 0, (cudaStream_t) stream);
     if (e != cudaSuccess) {
@@ -479,9 +506,9 @@ void dec_moe_peer_math_test(const NativeExpertLayout& L, const unsigned long lon
     int dev = 0, sms = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-    dm_test_kernel<<<(unsigned) sms, kDmThreads, 0, (cudaStream_t) stream>>>(L, grp_ptr, start, n_groups, tok, dst,
-                                                                              (const block_q8_1*) xq, gate, up, out, sync,
-                                                                              gu2);
+    const auto test = dec_moe_peer_kernel(L.gu_type) == DmPeerKernel::Trellis ? dm_test_kernel<true> : dm_test_kernel<false>;
+    test<<<(unsigned) sms, kDmThreads, 0, (cudaStream_t) stream>>>(L, grp_ptr, start, n_groups, tok, dst,
+                                                                   (const block_q8_1*) xq, gate, up, out, sync, gu2);
     check("dec_moe_peer_math_test");
 }
 

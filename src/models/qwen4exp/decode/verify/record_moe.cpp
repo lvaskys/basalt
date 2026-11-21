@@ -122,14 +122,16 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             native_expert_grouped(L, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,
                                   v_.nat_xq_, v_.hit_scratch_, parts_out, cs);
         }
-        if (v_.dm_->stage_src != nullptr && v_.batch_rec_) {   // the staged share, once its copy is in staging
+        stamp(l, 20);
+        if (v_.dm_->stage_src != nullptr && (v_.batch_rec_ || v_.dm_->stage_decode)) {
             cudaStreamWaitEvent(cs, v_.dm_->st_join, 0);
+            stamp(l, 21);
             PdlScope pst(false);
             native_expert_grouped(L, P->sptr, P->sstart, P->scounts, P->sdst, P->stok, cap, cap, v_.nat_xq_,
                                   v_.hit_scratch_, parts_out, cs, kPcieGroupRows);
+        } else {
+            stamp(l, 21);
         }
-        stamp(l, 20);
-        stamp(l, 21);
         stamp(l, 22);
     } else if (v_.ar_on()) {
         stamp(l, 19);

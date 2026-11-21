@@ -7,4 +7,5 @@ const void* dm_peer_fn_q0_m0();
 const void* dm_peer_fn_q0_m1();
 const void* dm_peer_fn_q1_m0();
 const void* dm_peer_fn_q1_m1();
+const void* dm_peer_fn_trellis();
 }  // namespace basalt::kernels

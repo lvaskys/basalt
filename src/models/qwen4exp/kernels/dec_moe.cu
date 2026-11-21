@@ -1,5 +1,5 @@
 // src/models/qwen4exp/kernels/dec_moe.cu - the decode MoE tail and the persistent experts, on the shared expert kernels' device code.
-// The peer window kernel is not here: its four variants take minutes each to compile, so each has a TU of its own
+// The peer window kernel is not here: its variants each have a TU of their own
 // (dec_moe_peer_*.cu) and this one reaches it through dec_moe_peer.hpp.
 #include "dec_moe_prelude.cuh"
 #include "dec_moe_peer.hpp"
