@@ -2,11 +2,13 @@
 
     python3 -m unittest discover -s tools/migrations -p 'test_*.py'"""
 import json
+import shutil
 import struct
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -39,10 +41,13 @@ class Migrate(unittest.TestCase):
                          ("mtp/dense", self.mw.tobytes()), ("mtp/dense.index", mtp_index), ("profile", b"P" * 20),
                          ("hc8", b"old"), ("vision/mmproj", b"M" * 100)]
         self.v1 = self.t / "old.basalt"
+        self.write_v1(self.sections)
+
+    def write_v1(self, sections):
         saved, model_file.VERSION = model_file.VERSION, 1
         try:
             w = ModelWriter(str(self.v1))
-            for n, b in self.sections:
+            for n, b in sections:
                 w.add_bytes(n, b)
             w.add_bytes("meta", json.dumps(self.meta).encode())
             w.close()
@@ -76,6 +81,41 @@ class Migrate(unittest.TestCase):
         self.assertEqual(kv["general.sampling.top_k"], 20)          # the GGUF's own value stays
         self.assertEqual((kv["general.sampling.temp"], kv["general.sampling.top_p"]), (1.0, 0.95))
         self.assertNotIn("general.sampling.presence_penalty", kv)
+
+    def test_legacy_gyro(self):
+        layout = (b"# experts v7: layer gu_type d_type offset blob_bytes (n_expert 1, total 6)\n"
+                  b"0 147 147 0 2\n1 149 149 2 4\n")
+        folded = b"# basalt hadamard v1: prism.hadamard (sign_mode identity)\nblock 128\nlayer 0 1 1 1\nlayer 1 1 1 1\n"
+        self.write_v1(self.sections + [("experts", b"GYRO-L"), ("experts.layout", layout), ("experts.hadamard", folded)])
+        old = ModelFile(str(self.v1), versions=(1,))
+        for reflink in (False, True):
+            with self.subTest(reflink=reflink):
+                out = self.t / f"new-{reflink}.basalt"
+                # Exercise edits of a private clone on filesystems without reflinks too.
+                with patch.object(M.subprocess, "run", side_effect=lambda cmd, **_: shutil.copyfile(*cmd[-2:])):
+                    M.migrate(self.v1, out, reflink=reflink)
+                m = ModelFile(str(out))
+                self.assertEqual(m.read("experts.layout"),
+                                 b"# experts v8: layer gu_type d_type offset blob_bytes up_type (n_expert 1, total 6)\n"
+                                 b"0 147 147 0 2 147\n1 149 149 2 4 149\n")
+                for n in ("experts", "experts.hadamard", "dense", "mtp/dense"):
+                    self.assertEqual(m.read(n), old.read(n), n)
+                    if reflink:
+                        self.assertEqual(m.section(n), old.section(n), n)
+                self.assertTrue(all(m.verify(n) for n in m.names()))
+                self.assertEqual(old.read("experts.layout"), layout)
+
+    def test_v7_with_mixed_gate_and_up(self):
+        layout = (b"# experts v7: layer gu_type d_type offset blob_bytes up_type (n_expert 1, total 6)\n"
+                  b"0 22 20 0 6 16\n")
+        self.write_v1(self.sections + [("experts", b"MIXED!"), ("experts.layout", layout)])
+        out = self.t / "mixed.basalt"
+        M.migrate(self.v1, out)
+        self.assertEqual(ModelFile(str(out)).read("experts.layout"), layout)
+        self.write_v1(self.sections + [("experts", b"MIXED!"), ("experts.layout", layout),
+                                       ("experts.hadamard", b"# basalt hadamard v1: prism.hadamard\n")])
+        with self.assertRaisesRegex(SystemExit, "five-column Gyro v7 layout"):
+            M.migrate(self.v1, self.t / "invalid.basalt")
 
     def test_refusals(self):
         out = self.t / "new.basalt"

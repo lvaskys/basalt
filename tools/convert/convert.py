@@ -295,17 +295,10 @@ class Job:
     def hc8(self):
         """The `hc8` section, from the `dense` and `mtp/dense` sections already written."""
         t = time.time()
-        self.w.f.flush()
-        at = {e[0]: (e[1], e[2]) for e in self.w.entries}
-        with open(self.w.path, "rb") as f:
-            def read(name, off, size):
-                f.seek(at[name][0] + off)
-                return f.read(size)
-            whole = lambda n: read(n, 0, at[n][1]) if n in at else None
-            try:
-                data = H.section(read, whole("dense.index"), whole("mtp/dense.index"))
-            except H.Hc8Error as e:
-                raise S.ConvertError(f"hc8: {e}")
+        try:
+            data = H.from_writer(self.w)
+        except H.Hc8Error as e:
+            raise S.ConvertError(f"hc8: {e}")
         self.w.add_bytes("hc8", data)
         self._report("hc8", len(data), time.time() - t)
 

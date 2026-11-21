@@ -133,3 +133,20 @@ def section(read, dense_index: bytes, mtp_index: bytes | None) -> bytes:
         w = _bf16(read("mtp/dense", off, nb), 4, r, c, f[0])
         copies.append(("mtp." + f[0], r, c, quantize(w)))
     return table(copies)
+
+
+def from_writer(writer) -> bytes:
+    """Build hc8 from the dense sections already written to the output pack."""
+    writer.f.flush()
+    sections = {name: (off, size) for name, off, size, _ in writer.entries}
+    with open(writer.path, "rb") as f:
+        def read(name, off, size):
+            start, length = sections[name]
+            if off < 0 or size < 0 or off + size > length:
+                raise Hc8Error(f"{name}: read past the section")
+            f.seek(start + off)
+            return f.read(size)
+
+        dense_index = read("dense.index", 0, sections["dense.index"][1])
+        mtp_index = read("mtp/dense.index", 0, sections["mtp/dense.index"][1]) if "mtp/dense.index" in sections else None
+        return section(read, dense_index, mtp_index)

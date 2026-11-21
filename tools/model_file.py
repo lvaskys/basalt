@@ -44,11 +44,17 @@ class Stream:
 class ModelWriter:
     """Sections are appended in order; the header and table are written by close()."""
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, *, keep: list[tuple[str, int, int, bytes]] | None = None):
+        """Write a new file, or append to verified sections already present in a private copy of a pack."""
         self.path = path
-        self.f = open(path, "wb")
-        self.f.write(b"\0" * HEADER_BYTES)
-        self.entries: list[tuple[str, int, int, bytes]] = []
+        self.entries: list[tuple[str, int, int, bytes]] = list(keep or ())
+        if keep is None:
+            self.f = open(path, "wb")
+            self.f.write(b"\0" * HEADER_BYTES)
+        else:
+            self.f = open(path, "r+b")
+            self.f.seek(max((off + size for _, off, size, _ in keep), default=HEADER_BYTES))
+            self.f.truncate()
 
     def _start(self, name: str) -> int:
         if len(name.encode()) >= 64:
@@ -143,6 +149,7 @@ class ModelWriter:
         self.f.write(HEADER.pack(MAGIC, VERSION, len(self.entries), end, b"\0" * 40))
         for name, off, n, digest in self.entries:
             self.f.write(ENTRY.pack(name.encode(), off, n, digest, b"\0" * 16))
+        self.f.write(b"\0" * (HEADER_BYTES - self.f.tell()))
         self.f.close()
 
 
