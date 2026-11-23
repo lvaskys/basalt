@@ -56,6 +56,7 @@ struct Prefill::Impl {
     float* attn_scratch = nullptr;
     int64_t attn_batch = 32, cap = 0;
     // MoE
+    float* folded = nullptr;                 // one rotated gate/up input row per token for MMQ
     float *logits = nullptr, *w = nullptr, *GU = nullptr, *Dm = nullptr, *sgate = nullptr, *sup = nullptr,
           *shared = nullptr, *sg = nullptr;
     int32_t *ids = nullptr, *slot_dev = nullptr, *src_dev = nullptr;

@@ -60,19 +60,6 @@ std::vector<uint8_t> make_blob(const Geo& g, std::mt19937& rng, std::vector<floa
     return b;
 }
 
-// silu(gate) * up of split rows
-__global__ void k_swiglu(const float* gu, float* h, int64_t n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const int64_t r = i / FF, k = i - r * FF;
-    const float g = gu[r * 2 * FF + k], u = gu[r * 2 * FF + FF + k];
-    h[i] = g / (1.f + __expf(-g)) * u;
-}
-void swiglu(const float* gu, float* h, int64_t rows, void* stream) {
-    const int64_t n = rows * FF;
-    if (n > 0) k_swiglu<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gu, h, n);
-}
-
 struct Routed {
     std::vector<std::vector<int32_t>> pairs;   // [expert] pair = t * K + j
 };
@@ -152,7 +139,7 @@ std::vector<float> main_rows(const Geo& g, const std::vector<std::vector<uint8_t
         };
         p.w = w;
         launches(p);
-        swiglu(gu, h, R, nullptr);
+        mmq::swiglu(gu, h, R, FF, false, nullptr);
         mmq::quantize(h, nullptr, hq, kDown, FF, FF, R, nullptr);
         mmq::Product d = p;
         d.w = (uint8_t*) w + g.down_off;
@@ -239,7 +226,7 @@ int main() {
             cudaMemset(b, 0, mmq::q8_bytes(Rg, N));
             int bad = 0, nt = 0;
             for (ggml_type t : {kGu, kDown, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_Q8_0, GGML_TYPE_NVFP4,
-                                GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL, GGML_TYPE_Q2_0}) {
+                                GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL, GGML_TYPE_Q2_0, GGML_TYPE_TQ2_T, GGML_TYPE_TQP7}) {
                 ++nt;
                 mmq::quantize(dx, nullptr, all, t, N, N, T, nullptr);
                 mmq::gather_q8(all, T, dids, a, Rg, N, nullptr);
@@ -301,7 +288,7 @@ int main() {
         L.down_off = g.down_off;
         L.d_stride = g.stride;
         L.act = [](const float* gu, float* h, const basalt::prefill::PeerShare::Launch& l, void* stream) {
-            swiglu(gu, h, l.rows, stream);
+            mmq::swiglu(gu, h, l.rows, FF, false, stream);
         };
 
         float* ddst = nullptr;

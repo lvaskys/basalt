@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <type_traits>
 #include "basalt/log.hpp"
 
@@ -157,10 +158,28 @@ void with_type(ggml_type t, F&& f) {
         case GGML_TYPE_Q5_K: f(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{}); break;
         case GGML_TYPE_Q6_K: f(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{}); break;
         case GGML_TYPE_NVFP4: f(std::integral_constant<ggml_type, GGML_TYPE_NVFP4>{}); break;
+        case GGML_TYPE_TQ2_T: f(std::integral_constant<ggml_type, GGML_TYPE_TQ2_T>{}); break;
+        case GGML_TYPE_TQP5: f(std::integral_constant<ggml_type, GGML_TYPE_TQP5>{}); break;
+        case GGML_TYPE_TQP6: f(std::integral_constant<ggml_type, GGML_TYPE_TQP6>{}); break;
+        case GGML_TYPE_TQP7: f(std::integral_constant<ggml_type, GGML_TYPE_TQP7>{}); break;
         default:
             basalt::log::error("basalt", "prefill mmq: type %d is not covered", (int) t);
             std::exit(1);
     }
+}
+
+struct BlockGeometry {
+    int64_t weights;
+    size_t bytes;
+};
+
+BlockGeometry block_geometry(ggml_type t) {
+    BlockGeometry g{};
+    with_type(t, [&](auto c) {
+        using Traits = ggml_cuda_type_traits<decltype(c)::value>;
+        g = {Traits::qk, Traits::bs};
+    });
+    return g;
 }
 
 }  // namespace
@@ -168,7 +187,7 @@ void with_type(ggml_type t, F&& f) {
 bool built() { return true; }
 
 bool supported(int t) {
-    switch ((ggml_type) t) {
+    switch (t) {
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M:
         case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S:
@@ -179,6 +198,7 @@ bool supported(int t) {
         case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K:   // the UD packs' 2- and 3-bit K-quant layers
         case GGML_TYPE_Q6_K:   // the UD-Q5_K_XL and UD-Q6_K_XL gate/up
         case GGML_TYPE_NVFP4:  // the products leave out the per-expert tail scales (see swiglu)
+        case GGML_TYPE_TQ2_T: case GGML_TYPE_TQP5: case GGML_TYPE_TQP6: case GGML_TYPE_TQP7:
             return true;
         default:
             return false;
@@ -202,8 +222,11 @@ bool fits(int t, int64_t w_rows) {
             static bool said[GGML_TYPE_COUNT] = {};
             if (t >= 0 && t < GGML_TYPE_COUNT && !said[t]) {
                 said[t] = true;
+                const char* name = ggml_type_name((ggml_type) t);
+                const std::string format = name ? name : "type " + std::to_string(t);
                 basalt::log::warn("basalt", "prompt kernels: llama.cpp's MMQ has no tile for %s (%lld rows) on GPU %d "
-                                     "(%zu bytes of shared memory per block): that product takes the non-MMQ path ", ggml_type_name((ggml_type) t), (long long) w_rows, id, smpbo);
+                                     "(%zu bytes of shared memory per block): that product takes the non-MMQ path ",
+                                     format.c_str(), (long long) w_rows, id, smpbo);
             }
             return false;
         }
@@ -212,12 +235,13 @@ bool fits(int t, int64_t w_rows) {
 }
 
 size_t matrix_bytes(int t, int64_t rows, int64_t cols) {
-    return (size_t) rows * (size_t) (cols / ggml_blck_size((ggml_type) t)) * ggml_type_size((ggml_type) t);
+    const BlockGeometry g = block_geometry((ggml_type) t);
+    return (size_t) rows * (size_t) (cols / g.weights) * g.bytes;
 }
 
 size_t gu_slot_bytes(int gate_type, int up_type, int64_t n_ff, int64_t n_embd) {
     if (up_type == gate_type) return matrix_bytes(gate_type, 2 * n_ff, n_embd);
-    const size_t a = ggml_type_size((ggml_type) gate_type), b = ggml_type_size((ggml_type) up_type);
+    const size_t a = block_geometry((ggml_type) gate_type).bytes, b = block_geometry((ggml_type) up_type).bytes;
     size_t l = a, x = a, y = b;
     while (y != 0) { const size_t t = x % y; x = y; y = t; }
     l = a / x * b;                                    // lcm of the two block sizes
@@ -249,17 +273,20 @@ Context::~Context() { delete (ggml_backend_cuda_context*) ctx_; }
 void Context::run(const Product& p, void* stream) {
     if (p.n <= 0 || p.max_rows <= 0) return;
     const ggml_type t = (ggml_type) p.type;
-    const int64_t qk = ggml_blck_size(t), bpr = p.w_cols / qk;
     // the grid always covers max_rows; opt_rows only picks the tile width
     const int64_t opt = p.opt_rows > 0 && p.opt_rows < p.max_rows ? p.opt_rows : p.max_rows;
-    const mmq_args a = {(const char*) p.w, t, (const int*) p.xq, p.ids, p.bounds, p.dst,
-                        p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
-                        p.n, p.n, (int64_t) (p.expert_bytes / ggml_type_size(t)), 0, 0,
-                        1, 1, 0, 0, 0,
-                        p.max_rows, opt};
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
     const cudaStream_t s = (cudaStream_t) stream;
-    with_type(t, [&](auto c) { mul_mat_q_case<decltype(c)::value>(ctx, a, s); });
+    with_type(t, [&](auto c) {
+        constexpr ggml_type ty = decltype(c)::value;
+        using Traits = ggml_cuda_type_traits<ty>;
+        const mmq_args a = {(const char*) p.w, ty, (const int*) p.xq, p.ids, p.bounds, p.dst,
+                            p.w_cols, p.w_rows, p.total_rows, p.w_cols / Traits::qk, p.total_rows, p.ld_dst,
+                            p.n, p.n, (int64_t) (p.expert_bytes / Traits::bs), 0, 0,
+                            1, 1, 0, 0, 0,
+                            p.max_rows, opt};
+        mul_mat_q_case<ty>(ctx, a, s);
+    });
     ck(cudaGetLastError(), "mul_mat_q");
 }
 

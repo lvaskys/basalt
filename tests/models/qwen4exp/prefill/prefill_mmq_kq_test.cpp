@@ -11,7 +11,10 @@
 // by rounding (MMQ's stream-k split and tile width follow the launch's size, for every format; H's int8 rounding can
 // carry that to one int8 step of an H value), at most a tenth of MMQ's worst-row error against the reference.  Part 2 (timing, --bench): one group of 16 experts at 64-640 rows each, the FP16 path against MMQ
 // (with its gathers, and its products alone), microseconds per expert and the achieved int8/fp16 TFLOP/s.
-// --no-ref, --bench.  Exit 77 without a CUDA device.
+// --trellis exercises folded TQ2_T and TQP5/6/7. --ampere runs those MMQ cases on a visible Ampere peer.
+// --no-ref, --bench. Exit 77 without the requested CUDA device.
+#include "basalt/kernels/cpu/hadamard.hpp"
+#include "basalt/kernels/cpu/tq_cpu.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
@@ -29,6 +32,7 @@
 #include <cstring>
 #include <memory>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -36,8 +40,11 @@
 
 namespace {
 namespace mmq = basalt::prefill::mmq;
+namespace cpu = basalt::kernels::cpu;
+namespace kernels = basalt::kernels;
 
 constexpr int N = 2560, FF = 640, K = 10, GROUP = 16;
+constexpr int HAD_BLOCK = 128;
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
@@ -55,13 +62,29 @@ struct Dev {
 struct Pair {
     ggml_type gu, d;
     const char* name;
+    bool folded = false;
 };
+
+struct Signs {
+    float input[N], down[FF];
+};
+
+const Signs& signs() {
+    static const Signs s = [] {
+        std::mt19937 rng(43);
+        Signs s{};
+        for (float& v : s.input) v = (rng() & 1) ? 1.f : -1.f;
+        for (float& v : s.down) v = (rng() & 1) ? 1.f : -1.f;
+        return s;
+    }();
+    return s;
+}
 
 struct Geo {
     size_t gu_row, d_row, up_off, down_off, bytes;
     explicit Geo(const Pair& p) {
-        gu_row = ggml_row_size(p.gu, N);
-        d_row = ggml_row_size(p.d, FF);
+        gu_row = p.folded ? kernels::iq_row_bytes(p.gu, N) : ggml_row_size(p.gu, N);
+        d_row = p.folded ? kernels::iq_row_bytes(p.d, FF) : ggml_row_size(p.d, FF);
         up_off = gu_row * FF;
         down_off = 2 * up_off;
         bytes = down_off + d_row * N;
@@ -72,10 +95,13 @@ struct Geo {
 // the weights' typical magnitude is that of a 4-5 bit expert (a few hundredths), and with the minimum at about the
 // codes' mean times the scale, so the weights are centred on zero as a trained matrix's are
 void fill_matrix(uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt19937& rng) {
-    const size_t bs = ggml_type_size(t), nb = (size_t) rows * (size_t) (cols / ggml_blck_size(t));
+    const bool tq = cpu::tq_supported(t);
+    const int64_t weights = tq ? 128 : ggml_blck_size(t);
+    const size_t bs = tq ? kernels::iq_row_bytes(t, weights) : ggml_type_size(t);
+    const size_t nb = (size_t) rows * (size_t) (cols / weights);
     std::uniform_int_distribution<int> byte(0, 255);
     for (size_t i = 0; i < nb * bs; ++i) m[i] = (uint8_t) byte(rng);
-    float lo = 0.0008f, mid = 0.0f;   // mid: the minimum's size in units of d
+    float lo = tq ? 0.004f : 0.0008f, mid = 0.0f;   // mid: the minimum's size in units of d
     switch (t) {
         case GGML_TYPE_Q4_K: lo = 0.0002f; mid = 7.5f; break;    // times 6-bit sub-scales and sub-minima
         case GGML_TYPE_Q5_K: lo = 0.0001f; mid = 15.5f; break;
@@ -129,6 +155,13 @@ void dequant(const Pair& p, const Geo& g, const std::vector<uint8_t>& b, std::ve
     const auto* td = ggml_get_type_traits(p.d);
     gu.resize((size_t) 2 * FF * N);
     dn.resize((size_t) N * FF);
+    if (p.folded) {
+        for (int r = 0; r < 2 * FF; ++r)
+            cpu::tq_dequant_row(p.gu, b.data() + (size_t) r * g.gu_row, N, gu.data() + (size_t) r * N);
+        for (int r = 0; r < N; ++r)
+            cpu::tq_dequant_row(p.d, b.data() + g.down_off + (size_t) r * g.d_row, FF, dn.data() + (size_t) r * FF);
+        return;
+    }
     for (int r = 0; r < 2 * FF; ++r) tg->to_float(b.data() + (size_t) r * g.gu_row, gu.data() + (size_t) r * N, N);
     for (int r = 0; r < N; ++r) td->to_float(b.data() + g.down_off + (size_t) r * g.d_row, dn.data() + (size_t) r * FF, FF);
 }
@@ -184,9 +217,10 @@ Routing sort_rows(const std::vector<int32_t>& ids, int E) {
 // MMQ, as expert_mmq.cpp runs a native layer: per group of 16 routed experts a gather, gate/up, SwiGLU (gate rows, then
 // up rows), q8_1 of H, down.  Dm [rows][N] in sorted-row order.
 struct MmqBufs {
-    Dev xq, gu, h, hq, dm, ident, bounds, grp_gu, grp_d;
+    Dev rotated, xq, gu, h, hq, dm, ident, bounds, grp_gu, grp_d;
     MmqBufs(const Pair& p, int64_t rows, int E)
-        : xq(mmq::q8_bytes(rows, N)), gu((size_t) rows * 1280 * 4), h((size_t) rows * FF * 4),
+        : rotated(p.folded ? (size_t) (rows / K) * N * 4 : 0),
+          xq(mmq::q8_bytes(rows, N)), gu((size_t) rows * 1280 * 4), h((size_t) rows * FF * 4),
           hq(mmq::q8_bytes(rows, FF)), dm((size_t) rows * N * 4), ident((size_t) rows * 4),
           bounds((size_t) (2 * (E + E / GROUP + 2)) * 4), grp_gu(GROUP * mmq::matrix_bytes(p.gu, 1280, N) + 4096),
           grp_d(GROUP * mmq::matrix_bytes(p.d, N, FF) + 4096) {}
@@ -208,6 +242,12 @@ void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const
             bh[n + 1 + g * (GROUP + 1) + i] = bh[std::min(n, g * GROUP + i)] - bh[g * GROUP];
     ck(cudaMemcpyAsync(b.bounds.p, bh.data(), bh.size() * 4, cudaMemcpyHostToDevice, s), "bounds");
     mmq::iota(b.ident.as<int32_t>(), rows, s);
+    if (p.folded) {
+        kernels::hadamard_rows(x_dev, b.rotated.as<float>(), rows / K, N, HAD_BLOCK,
+                               kernels::hadamard_device_signs(signs().input, N), s);
+        x_dev = b.rotated.as<float>();
+    }
+    const float* d_signs = p.folded ? kernels::hadamard_device_signs(signs().down, FF) : nullptr;
     mmq::quantize(x_dev, src_dev, b.xq.p, (int) p.gu, N, N, rows, s);
     for (size_t j = 0; j < n; ++j) {
         const size_t q = j % GROUP;
@@ -232,8 +272,10 @@ void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const
         gu.n = ngx; gu.xq = b.xq.p; gu.bounds = b.bounds.as<int32_t>() + j0; gu.ids = b.ident.as<int32_t>();
         gu.total_rows = rows; gu.max_rows = maxr; gu.dst = b.gu.as<float>(); gu.ld_dst = 1280;
         ctx.run(gu, s);
-        mmq::swiglu(b.gu.as<float>() + r0 * 1280, b.h.as<float>() + r0 * FF, nr, FF, false, s);
-        mmq::quantize(b.h.as<float>() + r0 * FF, nullptr, b.hq.p, (int) p.d, FF, FF, nr, s);
+        float* h = b.h.as<float>() + r0 * FF;
+        mmq::swiglu(b.gu.as<float>() + r0 * 1280, h, nr, FF, false, s);
+        if (p.folded) kernels::hadamard_rows(h, h, nr, FF, HAD_BLOCK, d_signs, s);
+        mmq::quantize(h, nullptr, b.hq.p, (int) p.d, FF, FF, nr, s);
         mmq::Product dn;
         dn.w = direct ? (const void*) (b0 + geo.down_off) : b.grp_d.p; dn.type = (int) p.d; dn.w_rows = N; dn.w_cols = FF;
         dn.expert_bytes = direct ? stride : db;
@@ -265,15 +307,22 @@ void run_f16(const Pair& p, const Geo& geo, basalt::prefill::Gemm& gemm, F16Bufs
         gemm.f16(b.xs.as<uint16_t>() + o0 * N, b.dq_gu.as<uint16_t>(), b.gu.as<float>() + o0 * 1280, ne, 1280, N);
         basalt::prefill::swiglu_interleaved(b.gu.as<float>() + o0 * 1280, b.hh.as<uint16_t>() + o0 * FF, ne, s);
         ck(cudaGetLastError(), "swiglu");
+        if (p.folded)
+            kernels::hadamard_rows_f16(b.hh.as<uint16_t>() + o0 * FF, ne, FF, HAD_BLOCK,
+                                       kernels::hadamard_device_signs(signs().down, FF), s);
         gemm.f16(b.hh.as<uint16_t>() + o0 * FF, b.dq_d.as<uint16_t>(), b.dm.as<float>() + o0 * N, ne, N, FF);
     }
 }
 // X in sorted-row order, FP16 (the prompt path's Xs)
-void upload_xs(const std::vector<float>& x, const Routing& r, F16Bufs& b) {
+void upload_xs(const Pair& p, const std::vector<float>& x, const Routing& r, F16Bufs& b, cudaStream_t s) {
     std::vector<ggml_fp16_t> h(r.src.size() * N);
     for (size_t i = 0; i < r.src.size(); ++i)
         for (int k = 0; k < N; ++k) h[i * N + k] = ggml_fp32_to_fp16(x[(size_t) r.src[i] * N + k]);
-    ck(cudaMemcpy(b.xs.p, h.data(), h.size() * 2, cudaMemcpyHostToDevice), "xs");
+    ck(cudaMemcpyAsync(b.xs.p, h.data(), h.size() * 2, cudaMemcpyHostToDevice, s), "xs");
+    if (p.folded)
+        kernels::hadamard_rows_f16(b.xs.as<uint16_t>(), (int64_t) r.src.size(), N, HAD_BLOCK,
+                                   kernels::hadamard_device_signs(signs().input, N), s);
+    ck(cudaStreamSynchronize(s), "upload xs");
 }
 
 struct Err {
@@ -320,7 +369,7 @@ void print_err(const char* what, const Err& e) {
 bool has_f16(const Pair& p) { return p.gu != GGML_TYPE_Q6_K; }
 
 // part 1
-void run_pair(const Pair& p, bool outliers, cudaStream_t s) {
+void run_pair(const Pair& p, bool outliers, bool test_f16, cudaStream_t s) {
     constexpr int T = 256, E = 64;
     const Geo geo(p);
     std::mt19937 rng(11 + (unsigned) p.gu * 7 + (unsigned) p.d + (outliers ? 1000u : 0u));
@@ -352,20 +401,23 @@ void run_pair(const Pair& p, bool outliers, cudaStream_t s) {
     ck(cudaStreamSynchronize(s), "mmq");
     const std::vector<float> y_mmq = download(mb.dm, (size_t) rows * N);
 
-    const bool f16 = has_f16(p);
+    const bool f16 = test_f16 && has_f16(p);
     basalt::prefill::Gemm gemm;
     std::vector<float> y_f16;
     if (f16) {
         std::string err;
         if (!gemm.init(s, 0, err)) throw std::runtime_error(err);
         F16Bufs fb(rows);
-        upload_xs(x, r, fb);
+        upload_xs(p, x, r, fb, s);
         run_f16(p, geo, gemm, fb, r, blob, s);
         ck(cudaStreamSynchronize(s), "f16");
         y_f16 = download(fb.dm, (size_t) rows * N);
     }
 
     // the reference
+    std::vector<float> x_ref = x;
+    if (p.folded)
+        for (int t = 0; t < T; ++t) cpu::hadamard_rotate(x_ref.data() + (size_t) t * N, N, HAD_BLOCK, signs().input);
     std::vector<float> ref((size_t) rows * N);
     std::vector<std::thread> th;
     const int nth = std::max(1, std::min(32, (int) std::thread::hardware_concurrency()));
@@ -377,13 +429,14 @@ void run_pair(const Pair& p, bool outliers, cudaStream_t s) {
                 dequant(p, geo, host[(size_t) e], gu, dn);
                 for (int64_t i = 0; i < rows; ++i) {
                     if (ids[(size_t) i] != e) continue;
-                    const float* xr = x.data() + (size_t) (i / K) * N;
+                    const float* xr = x_ref.data() + (size_t) (i / K) * N;
                     for (int ff = 0; ff < FF; ++ff) {
                         double gt = 0, up = 0;
                         const float *wg = gu.data() + (size_t) ff * N, *wu = gu.data() + (size_t) (FF + ff) * N;
                         for (int k = 0; k < N; ++k) { gt += (double) wg[k] * xr[k]; up += (double) wu[k] * xr[k]; }
                         h[(size_t) ff] = (float) (gt / (1.0 + std::exp(-gt)) * up);
                     }
+                    if (p.folded) cpu::hadamard_rotate(h.data(), FF, HAD_BLOCK, signs().down);
                     for (int o = 0; o < N; ++o) {
                         double a = 0;
                         const float* wd = dn.data() + (size_t) o * FF;
@@ -400,8 +453,11 @@ void run_pair(const Pair& p, bool outliers, cudaStream_t s) {
     const Err em = compare(y_mmq, srow, ref, pairi, (size_t) rows);
     print_err("MMQ vs reference:", em);
     if (f16) {
-        print_err("FP16 path vs reference:", compare(y_f16, srow, ref, pairi, (size_t) rows));
+        const Err ef = compare(y_f16, srow, ref, pairi, (size_t) rows);
+        print_err("FP16 path vs reference:", ef);
         print_err("MMQ vs FP16 path:", compare(y_mmq, srow, y_f16, srow, (size_t) rows));
+        if (p.folded && ef.rms > 2e-3)
+            throw std::runtime_error(std::string(p.name) + ": FP16 reference is outside its rounding tolerance");
     }
     const double lim_rms = outliers ? 3e-2 : 2e-2, lim_worst = outliers ? 0.15 : 0.1;
     if (em.rms > lim_rms || em.worst > lim_worst)
@@ -488,7 +544,7 @@ template <typename F> double time_ms(F f, cudaStream_t s, int reps) {
     return v[v.size() / 2];
 }
 
-void bench_pair(const Pair& p, cudaStream_t s) {
+void bench_pair(const Pair& p, bool test_f16, cudaStream_t s) {
     constexpr int E = GROUP;
     const Geo geo(p);
     std::mt19937 rng(5 + (unsigned) p.gu);
@@ -502,7 +558,7 @@ void bench_pair(const Pair& p, cudaStream_t s) {
         ck(cudaMemcpy(blobs.as<uint8_t>() + (size_t) e * stride, h.data(), geo.bytes, cudaMemcpyHostToDevice), "blob");
         blob[(size_t) e] = blobs.as<uint8_t>() + (size_t) e * stride;
     }
-    const bool f16 = has_f16(p);
+    const bool f16 = test_f16 && has_f16(p);
     basalt::prefill::Gemm gemm;
     std::string err;
     if (f16 && !gemm.init(s, 0, err)) throw std::runtime_error(err);
@@ -525,7 +581,7 @@ void bench_pair(const Pair& p, cudaStream_t s) {
         ck(cudaMemcpy(src_dev.p, r.src.data(), r.src.size() * 4, cudaMemcpyHostToDevice), "src");
         MmqBufs mb(p, rows, E);
         F16Bufs fb(f16 ? rows : 1);
-        if (f16) upload_xs(x, r, fb);
+        if (f16) upload_xs(p, x, r, fb, s);
         const int reps = 21;
         const double t_f16 = f16 ? time_ms([&] { run_f16(p, geo, gemm, fb, r, blob, s); }, s, reps) : 0.0;
         const double t_mmq = time_ms([&] {
@@ -553,11 +609,23 @@ int main(int argc, char** argv) {
             std::printf("no CUDA device - skipped\n");
             return 77;
         }
-        bool ref = true, bench = false;
+        bool ref = true, bench = false, trellis = false, ampere = false;
         for (int i = 1; i < argc; ++i) {
             if (!std::strcmp(argv[i], "--no-ref")) ref = false;
             else if (!std::strcmp(argv[i], "--bench")) bench = true;
+            else if (!std::strcmp(argv[i], "--trellis")) trellis = true;
+            else if (!std::strcmp(argv[i], "--ampere")) ampere = true;
             else throw std::runtime_error(std::string("unknown argument ") + argv[i]);
+        }
+        if (ampere) {
+            int dev = 0;
+            for (; dev < n_dev; ++dev) {
+                cudaDeviceProp prop{};
+                ck(cudaGetDeviceProperties(&prop, dev), "device properties");
+                if (prop.major == 8 && (prop.minor == 0 || prop.minor == 6)) break;
+            }
+            if (dev == n_dev) return 77;
+            ck(cudaSetDevice(dev), "set Ampere device");
         }
         const Pair pairs[] = {{GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, "Q4_K / Q5_1"},
                               {GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, "Q4_K / Q5_0"},
@@ -566,21 +634,26 @@ int main(int argc, char** argv) {
                               {GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, "Q6_K / Q8_0"},
                               {GGML_TYPE_Q2_K, GGML_TYPE_Q8_0, "Q2_K / Q8_0"},
                               {GGML_TYPE_Q3_K, GGML_TYPE_Q8_0, "Q3_K / Q8_0"}};
-        for (const Pair& p : pairs)
+        const Pair folded[] = {{GGML_TYPE_TQ2_T, GGML_TYPE_TQ2_T, "TQ2_T folded", true},
+                               {GGML_TYPE_TQP5, GGML_TYPE_TQP5, "TQP5 folded", true},
+                               {GGML_TYPE_TQP6, GGML_TYPE_TQP6, "TQP6 folded", true},
+                               {GGML_TYPE_TQP7, GGML_TYPE_TQP7, "TQP7 folded", true}};
+        const auto cases = trellis ? std::span<const Pair>(folded) : std::span<const Pair>(pairs);
+        for (const Pair& p : cases)
             if (!mmq::fits((int) p.gu, 1280) || !mmq::fits((int) p.d, N))
                 throw std::runtime_error(std::string(p.name) + ": MMQ does not take this pair");
         cudaStream_t s = nullptr;
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
         if (ref)
-            for (const Pair& p : pairs)
-                for (bool outliers : {false, true}) run_pair(p, outliers, s);
+            for (const Pair& p : cases)
+                for (bool outliers : {false, true}) run_pair(p, outliers, !ampere, s);
         if (bench)
-            for (const Pair& p : pairs) bench_pair(p, s);
+            for (const Pair& p : cases) bench_pair(p, !ampere, s);
         ck(cudaStreamDestroy(s), "destroy");
-        std::printf("prefill K-quant MMQ parity passed\n");
+        std::printf("prefill MMQ parity passed\n");
         return 0;
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "prefill K-quant MMQ parity failed: %s\n", e.what());
+        std::fprintf(stderr, "prefill MMQ parity failed: %s\n", e.what());
         return 1;
     }
 }

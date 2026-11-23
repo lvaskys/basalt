@@ -7,6 +7,38 @@
 #include "vecdotq.cuh"
 
 #include "mmq.cuh"
+#include "../../kernels/cuda/tq_lanes.cuh"
+
+// Adapted from Laurent Zuijdwijk's MMQ tile loader in agentionai/llama.cpp, via Strata PR #3806.
+// Copyright (c) 2023-2026 The ggml authors. MIT licence: see THIRD_PARTY_LICENSES.
+// Each thread decodes a lane of 16 weights into the Q3_K shared-memory layout.
+template <ggml_type type, int J, bool fallback>
+static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_trellis(
+        const char * __restrict__ x, int * __restrict__ x_tile, int kbx0, int i_max, int stride) {
+    using namespace basalt::kernels::trellis;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
+    constexpr int I = ggml_cuda_mmq_get_I(type, J, fallback);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+    constexpr int lanes_per_block = ggml_cuda_type_traits<type>::qk / 16;
+    constexpr int lanes_per_row = MMQ_ITER_K / 16;
+    constexpr int rows_per_warp = warp_size / lanes_per_row;
+
+    int * x_qs = x_tile;
+    float * x_df = (float *) (x_tile + 2*MMQ_TILE_NE_K);
+    const int lane = threadIdx.x % lanes_per_row;
+    const int kbx = lane / lanes_per_block;
+    const int iqs = 4 * (lane % lanes_per_block);
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / lanes_per_row;
+        if constexpr (fallback) i = min(i, i_max);
+        const TqLane q = tq_load<type>(x, kbx0 + i * stride + kbx, iqs);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) x_qs[i * sram_stride + 4 * lane + k] = q.q[k];
+        x_df[i * sram_stride + lane] = q.d * TQ_LUT_I8_SCALE;
+    }
+}
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q2_0(
         const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {

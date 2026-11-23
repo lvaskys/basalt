@@ -24,6 +24,7 @@
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "basalt/ggml/ggml_common.h"
+#include "basalt/ggml/ggml_common_tq.h"
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 #error "the MMQ kernels are built for compute capability 8.0 / 8.6 / 8.9 (an older peer) and 12.0 only"
@@ -212,8 +213,16 @@ MMQ_TYPE_TRAITS(GGML_TYPE_IQ3_S, QK_K, QR3_S, QI3_S, block_iq3_s);
 MMQ_TYPE_TRAITS(GGML_TYPE_IQ4_NL, QK4_NL, QR4_NL, QI4_NL, block_iq4_nl);
 MMQ_TYPE_TRAITS(GGML_TYPE_IQ4_XS, QK_K, QR4_XS, QI4_XS, block_iq4_xs);
 MMQ_TYPE_TRAITS(GGML_TYPE_NVFP4, QK_NVFP4, QR_NVFP4, QI_NVFP4, block_nvfp4);
+MMQ_TYPE_TRAITS(GGML_TYPE_TQ2_T, QK_TQ2_T, 4, QK_TQ2_T / 4, block_tq2_t);
+MMQ_TYPE_TRAITS(GGML_TYPE_TQP5, QK_TQP, 4, QK_TQP / 4, block_tqp5);
+MMQ_TYPE_TRAITS(GGML_TYPE_TQP6, QK_TQP, 4, QK_TQP / 4, block_tqp6);
+MMQ_TYPE_TRAITS(GGML_TYPE_TQP7, QK_TQP, 4, QK_TQP / 4, block_tqp7);
 
 #undef MMQ_TYPE_TRAITS
+
+static constexpr __host__ __device__ bool mmq_trellis(ggml_type type) {
+    return type == GGML_TYPE_TQ2_T || type == GGML_TYPE_TQP5 || type == GGML_TYPE_TQP6 || type == GGML_TYPE_TQP7;
+}
 
 // The device properties the MMQ launch code reads.
 struct ggml_cuda_device_info {

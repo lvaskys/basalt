@@ -131,6 +131,7 @@ const MmqPlan& mmq_plan() {
             }
             p.layer[(size_t) l] = 1;
             p.any = true;
+            p.fold_input |= lay.native && lay.fmt[(size_t) l].had_gu;
             p.gu_max = std::max(p.gu_max, mmq::gu_slot_bytes(gt, ut, 640, N));
             p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, N, 640));
         }
@@ -233,6 +234,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused) {
     a.take<float>(T * K * N, ok); a.take<float>(T * 640, ok);
     a.take<float>(T * 640, ok); a.take<uint16_t>(T * 640, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
     if (mp.any) {
+        if (mp.fold_input) a.take<float>(T * N, ok);
         a.take<uint8_t>(mb.xq, ok);
         a.take<float>(mb.h, ok);
         a.take<uint8_t>(mb.hq, ok);
@@ -302,6 +304,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.sgate = c.take<float>(T * 640, ok); m.sup = c.take<float>(T * 640, ok); m.sh_h = c.take<uint16_t>(T * 640, ok);
         m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
         if (mp.any) {
+            if (mp.fold_input) m.folded = c.take<float>(T * N, ok);
             m.Xq = c.take<uint8_t>(mb.xq, ok);
             m.H = c.take<float>(mb.h, ok);
             m.Hq = c.take<uint8_t>(mb.hq, ok);

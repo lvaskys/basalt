@@ -54,6 +54,7 @@ constexpr size_t MMQ_TAIL = 4096;
 constexpr size_t MMQ_SCALES = (size_t) MMQ_GROUP * 16;
 struct MmqPlan {
     bool any = false, fallback = true;
+    bool fold_input = false;                  // rotate the routed experts' gate/up input
     std::vector<char> layer;                   // per layer: MMQ
     size_t gu_max = 0, d_max = 0;
 };

@@ -58,7 +58,7 @@ scores the decode path.
 |---|---|---|
 | Dense projections | fp16 weights and activations, cuBLAS, fp32 accumulate | fp16 activations |
 | Routed experts, MMQ | q8_1 activations, int8 mma | int8 activation rounding (every MMQ format) |
-| Routed experts, Gyro | FP16 dequantized weights and cuBLAS on the primary GPU | The gathered gate/up inputs and SwiGLU outputs rotate in FP32, then round to FP16. The CPU share uses its decode arithmetic. |
+| Routed experts, Gyro (TQ2_T and TQP5/6/7) | MMQ with the int8 trellis codebook and q8_1 activations on both GPUs where peer prefill applies | Gate/up inputs rotate once per token in FP32 before gathering. SwiGLU outputs rotate before the down product's q8_1 quantization. |
 | Routed experts, FP4 tensor cores (NVFP4, chunks of 1,024 or more) | E2M1 activations with a UE4M3 scale per 16 values and one fp32 scale per token; `mma kind::mxf4nvf4` | W4A4; numerics change against MMQ |
 | Routed experts, CPU pool (chunks under 6,144 tokens) | ggml dot products, the same as decode's RAM tier | the CPU rounding above |
 | Attention | int8 and fp16 KV: q and p in fp16, one fp16 mma, fp32 accumulate (q4_0 KV: hi + lo fp16 parts) | output within 1.5e-3 of an FP64 reference |
@@ -77,6 +77,21 @@ Measured prefill numbers (NVIDIA-checkpoint NVFP4 pack, 400 W + 180 W, T 3, int8
 | FP4 vs MMQ speed, 400 W + 180 W, cold | MMQ 17 to 19% slower: 16K 6,456 against 7,807 tok/s; 64K 8,201 against 10,126 tok/s |
 | CPU share 0 (all GPU) against 1 (all CPU), NVFP4 DQ6_K, 20 chunks | PPL 2.3046 / 2.3068, KLD 0.07337 / 0.07085, top-1 93.04% / 93.12%; paired +0.0025 [-0.0005, +0.0055] |
 | K-quant MMQ against the FP16 path | rel RMS 1.08e-2 against 5e-4 (MMQ carries int8 activation rounding); 100-chunk gate within run noise |
+
+Gyro prefill on an RTX 5060 at 145 W and an RTX 3050 at 130 W, with 512-token chunks and int8 KV. The cold ABBA runs
+kept expert placement fixed, with all experts resident in RAM or VRAM. The rates are engine tokens per second.
+
+| Pack | 549-token prompt, FP16 to peer MMQ | 2,110-token prompt, FP16 to peer MMQ |
+|---|---:|---:|
+| Gyro-M | 176 to 237 | 238 to 318 |
+| Gyro-L | 152 to 195 | 221 to 261 |
+
+The 100-chunk BF16 gate used T 3, int8 KV and the same expert placement for each pack.
+
+| Pack | PPL, FP16 to peer MMQ | Mean KLD, FP16 to peer MMQ | Top-1 agreement, FP16 to peer MMQ |
+|---|---:|---:|---:|
+| Gyro-M | 3.5391 to 3.5417 | 0.2472 to 0.2475 | 84.29% to 84.28% |
+| Gyro-L | 3.3307 to 3.3334 | 0.1008 to 0.0995 | 89.76% to 89.80% |
 
 ## QAD checkpoint
 

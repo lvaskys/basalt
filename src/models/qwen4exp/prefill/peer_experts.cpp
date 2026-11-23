@@ -8,6 +8,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
 
@@ -18,7 +19,7 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
     peer_now = use_mmq && !order_peer.empty();
     if (!peer_now) return true;
     PeerPrefill& P = *ppc;
-    const auto& f = lay.fmt[(size_t) l];
+    const auto* f = lay.native ? &lay.fmt[(size_t) l] : nullptr;
     std::vector<PeerShare::Expert> ex;
     PeerShare::Layer L;
     L.gu_type = mmq_gt;
@@ -54,7 +55,7 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
         };
         L.stage = [](const std::vector<std::pair<const uint8_t*, bool>>&, uint8_t*, void*) {};
         PeerPrefill* pp = &P;
-        const size_t down_off = f.down_off, tail_off = f.bytes - f.tail;
+        const size_t down_off = f->down_off, tail_off = f->bytes - f->tail;
         L.products = [pp, scales_at, down_off, tail_off](const PeerShare::Launch& lv, void* stream) {
             const cudaStream_t s = (cudaStream_t) stream;
             if (lv.first) {
@@ -96,8 +97,9 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
         }
         // a group's blobs out of the peer's slots into the MMQ layout of a group buffer (peer_down_at)
         const size_t gub = mmq_gub, gb = mmq_gb, ub = mmq_ub, db = mmq_db, down_at = peer_down_at(mmq_plan());
-        const bool native = lay.native;
-        const size_t up_off = f.up_off, down_off = f.down_off, tail = f.tail, bytes = f.bytes;
+        const bool native = f != nullptr;
+        const size_t up_off = native ? f->up_off : 0, down_off = native ? f->down_off : 0;
+        const size_t tail = native ? f->tail : 0, bytes = native ? f->bytes : 0;
         L.gu_stride = gub;
         L.down_off = down_at;
         L.d_stride = db;
@@ -114,12 +116,19 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
             cudaMemsetAsync(grp + blobs.size() * gub, 0, MMQ_TAIL, (cudaStream_t) stream);
             cudaMemsetAsync(grp_d + blobs.size() * db, 0, MMQ_TAIL, (cudaStream_t) stream);
         };
-        L.act = [native, tail, down_at](const float* gu, float* h, const PeerShare::Launch& lv, void* stream) {
+        const int had_block = f && f->had_d ? f->had_block : 0;
+        const float* peer_signs = nullptr;
+        if (had_block) {
+            const core::OnDevice od(P.dev);
+            peer_signs = basalt::kernels::hadamard_device_signs(f->d_signs, (int) f->n_ff);
+        }
+        L.act = [native, tail, down_at, had_block, peer_signs](const float* gu, float* h, const PeerShare::Launch& lv, void* stream) {
             const float* sc = native && tail ? grp_scales((uint8_t*) lv.stage + down_at) + 4 * lv.q0 : nullptr;
             mmq::swiglu(gu, h, lv.rows, 640, !native, stream, sc, lv.bounds, lv.n);
+            if (had_block) basalt::kernels::hadamard_rows(h, h, lv.rows, 640, had_block, peer_signs, stream);
         };
     }
-    return P.share->run(L, m.mixed, (int) T, ex, m.Dm + (size_t) rows_local * N, m.cs, err);
+    return P.share->run(L, mmq_input, (int) T, ex, m.Dm + (size_t) rows_local * N, m.cs, err);
 }
 
 }  // namespace basalt::prefill

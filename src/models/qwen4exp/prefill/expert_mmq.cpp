@@ -15,9 +15,18 @@ namespace basalt::prefill {
 using namespace detail;
 
 void Prefill::Run::Chunk::Experts::Group::prepare_products() {
+    const auto* f = lay.native ? &lay.fmt[(size_t) l] : nullptr;
+    if (f && f->had_d) down_signs = basalt::kernels::hadamard_device_signs(f->d_signs, (int) f->n_ff);
     if (use_mmq) {
-        // the layer's activations as q8_1 rows in expert order, straight from `mixed`
-        if (!fp4_l) mmq::quantize(m.mixed, m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
+        if (!fp4_l) {
+            // Rotate once per token, before gathering rows for either GPU. Router, shared and CPU experts use mixed.
+            if (f && f->had_gu) {
+                basalt::kernels::hadamard_rows(m.mixed, m.folded, T, N, f->had_block,
+                                               basalt::kernels::native_expert_gu_signs(*f), m.cs);
+                mmq_input = m.folded;
+            }
+            mmq::quantize(mmq_input, m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
+        }
         // each group's rows: absolute bounds (gate/up reads the layer's rows), relative ones (down
         // reads the group's own quantized H)
         const size_t n = order.size(), ng = (n + MMQ_GROUP - 1) / MMQ_GROUP;
@@ -42,13 +51,9 @@ void Prefill::Run::Chunk::Experts::Group::prepare_products() {
         }
     } else {
         gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
-        if (lay.native) {
-            const auto& f = lay.fmt[(size_t) l];
-            if (f.had_gu)
-                basalt::kernels::hadamard_rows_f16(m.Xs, T * K, N, f.had_block,
-                                                   basalt::kernels::native_expert_gu_signs(f), m.cs);
-            if (f.had_d) down_signs = basalt::kernels::hadamard_device_signs(f.d_signs, (int) f.n_ff);
-        }
+        if (f && f->had_gu)
+            basalt::kernels::hadamard_rows_f16(m.Xs, T * K, N, f->had_block,
+                                               basalt::kernels::native_expert_gu_signs(*f), m.cs);
     }
     // multi-GPU: the peer's share, enqueued before the primary's own experts so both cards work at once
 }
@@ -119,11 +124,13 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
         gu.w = m.grp_gu + mmq_gb; gu.type = mmq_ut; gu.dst = m.GU + 640;
     }
     m.mmq_ctx->run(gu, m.cs);
-    const bool scaled = lay.native && lay.fmt[(size_t) l].tail != 0;
-    mmq::swiglu(m.GU + r0 * 1280, m.H + r0 * 640, nr, 640, !lay.native, m.cs,
-                scaled ? grp_scales(m.grp_d) : nullptr,
+    const auto* f = lay.native ? &lay.fmt[(size_t) l] : nullptr;
+    float* h = m.H + r0 * 640;
+    mmq::swiglu(m.GU + r0 * 1280, h, nr, 640, !lay.native, m.cs,
+                f && f->tail ? grp_scales(m.grp_d) : nullptr,
                 m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1), ngx);
-    mmq::quantize(m.H + r0 * 640, nullptr, m.Hq, mmq_dt, 640, 640, nr, m.cs);
+    if (f && f->had_d) basalt::kernels::hadamard_rows(h, h, nr, 640, f->had_block, down_signs, m.cs);
+    mmq::quantize(h, nullptr, m.Hq, mmq_dt, 640, 640, nr, m.cs);
     mmq::Product dn;
     dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = 640; dn.expert_bytes = mmq_db;
     dn.n = ngx; dn.xq = m.Hq; dn.bounds = m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1);

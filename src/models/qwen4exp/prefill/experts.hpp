@@ -213,7 +213,8 @@ struct Prefill::Run::Chunk::Experts::Group {
     std::vector<char> on_peer;
     int64_t rows_local = T * K, rows_peer = 0;
     std::vector<int32_t> order, order_peer;
-    const float* down_signs = nullptr;   // for the FP16 product with folded down weights
+    const float* mmq_input = m.mixed;
+    const float* down_signs = nullptr;   // primary's signs for folded down weights
     // a gate/up slot (gate rows, then up rows) and the gate's bytes in it; mmq_gub - mmq_gb or less are the up's
     const size_t mmq_gub = use_mmq ? mmq::gu_slot_bytes(mmq_gt, mmq_ut, 640, N) : 0;
     const size_t mmq_gb = use_mmq ? mmq::matrix_bytes(mmq_gt, 640, N) : 0, mmq_ub = use_mmq ? mmq::matrix_bytes(mmq_ut, 640, N) : 0;

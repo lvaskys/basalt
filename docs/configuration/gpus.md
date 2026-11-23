@@ -29,7 +29,7 @@ expert tier`:
   every layer; a slower second card takes the experts after the main card's. Every tier computes its experts with the
   main card's kernels, so where an expert sits does not change its rows. The second card also
   computes its experts' share of each prompt chunk: of any chunk when it is as fast as the main card, of chunks up to
-  2,559 rows when it is slower (a slower card costs a longer chunk more than the experts it saves the main card's link).
+  2,559 tokens when it is slower (a slower card costs a longer chunk more than the experts it saves the main card's link).
   When its memory is faster than the main card's it takes a share of each GDN mixer and of the head (one start line
   each; see [the GDN split](../precision/qwen38-flash-next.md#gdn-split-across-two-cards)).
 - **Idle.** The engine runs up to three expert tiers: a fifth card and later ones stay idle. So does a card that would hold no
@@ -123,7 +123,8 @@ refused at the start rather than failing at its first kernel. What such a peer d
 - It holds experts and computes their rows in every decode window, with the standard-CUDA kernels (Q8_1/Q2_0 and the
   GGUF i-quant rows, dp4a arithmetic) compiled for its own architecture. Where an expert sits does not change its rows.
 - It reads its experts' share of a prompt chunk for MMQ formats, under the slower-card rule above (chunks up to 2,559
-  rows). Gyro experts use the primary card's FP16 prompt path.
+  tokens). This includes Gyro-M (TQ2_T) and Gyro-L (TQP5, TQP6 and TQP7), with the Hadamard fold applied to each
+  input before quantization.
 - It takes a share of the LM head, split by vocabulary, when its bandwidth earns more than a quarter of the rows.
 - It does not run the rest of the main card's work: the dense weights, the KV cache, the drafter, TMA and the FP4
   tensor-core expert kernels stay on the Blackwell card. An NVFP4 pack's FP4 prompt share is main-card only, and

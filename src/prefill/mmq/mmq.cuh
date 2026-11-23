@@ -81,6 +81,10 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_NVFP4:
+        case GGML_TYPE_TQ2_T:
+        case GGML_TYPE_TQP5:
+        case GGML_TYPE_TQP6:
+        case GGML_TYPE_TQP7:
             return MMQ_Q8_1_DS_LAYOUT_D4;
         default:
             GGML_ABORT("fatal error");
@@ -156,13 +160,13 @@ struct ggml_cuda_mmq_config {
 };
 
 #define CASE(type_, nthreads_, occupancy_, I_, J_, sram_layout_, K_vram_, stream_k_, fallback_)                                           \
-    if (type == (type_) && J == (J_) && fallback == (fallback_)) {                                                                        \
+    if (tile_type == (type_) && J == (J_) && fallback == (fallback_)) {                                                                        \
         static_assert((nthreads_) %  32 == 0 && (nthreads_)       <= 512, "bad nthreads");                                                \
         static_assert(                          (occupancy_)      <=   8, "bad occupancy");                                               \
         static_assert((I_)        %  32 == 0,                             "bad I");                                                       \
         static_assert((J_)        %   8 == 0,                             "bad J");                                                       \
         static_assert((K_vram_)   % 256 == 0,                             "bad K_vram");                                                  \
-        return ggml_cuda_mmq_config((type_), (nthreads_), (occupancy_), (I_), (J_), (sram_layout_), (K_vram_), (stream_k_), (fallback_)); \
+        return ggml_cuda_mmq_config(type, (nthreads_), (occupancy_), (I_), (J_), (sram_layout_), (K_vram_), (stream_k_), (fallback_)); \
     }                                                                                                                                     \
 
 #include "mmq_config.cuh"
@@ -250,6 +254,12 @@ struct ggml_cuda_mmq_util_funcs {
 
 template <ggml_type type, int J, bool fallback>
 static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_funcs() {
+    if constexpr (mmq_trellis(type)) {
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_trellis<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    }
     switch (type) {
         case GGML_TYPE_Q2_0:
             return ggml_cuda_mmq_util_funcs(
@@ -1065,3 +1075,7 @@ MMQ_INSTANCES(extern, GGML_TYPE_IQ3_S);
 MMQ_INSTANCES(extern, GGML_TYPE_IQ4_NL);
 MMQ_INSTANCES(extern, GGML_TYPE_IQ4_XS);
 MMQ_INSTANCES(extern, GGML_TYPE_NVFP4);
+MMQ_INSTANCES(extern, GGML_TYPE_TQ2_T);
+MMQ_INSTANCES(extern, GGML_TYPE_TQP5);
+MMQ_INSTANCES(extern, GGML_TYPE_TQP6);
+MMQ_INSTANCES(extern, GGML_TYPE_TQP7);
