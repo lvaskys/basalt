@@ -2,7 +2,7 @@
 
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out MODEL.basalt \\
         [--mtp-source DIR] [--mtp-dense FILE] [--draft-vocab FILE] [--name NAME] [--compat-bf16] [--no-vision] [--force]
-    python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --sections-from BASE.basalt --out MODEL.basalt [--name NAME] [--force]
+    python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --sections-from BASE.basalt --out MODEL.basalt [--ple-from PLE.basalt] [--name NAME] [--force]
     python3 tools/convert/convert.py --dspark FILE --into PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt [--dense-q8-0] [--mtp-dense FILE] \\
         [--name NAME] [--workers N] [--force]
@@ -16,6 +16,7 @@ Inputs
                      (BASE's vocabulary must be the GGUF's); replaces --mmproj, --mtp-*, --draft-vocab and --dspark. A
                      tensor with a section of its own (the Engram table) whose shard stops after its header is copied
                      from BASE's section of the same tensor
+  --ple-from PLE.basalt  with a Flash-Next GGUF: copy the compatible n-gram table from PLE, independently of BASE
   --mmproj FILE      the vision projector GGUF (required unless --no-vision)
   --dspark FILE      deepseek41 only: the DSpark drafter GGUF, stored whole as the dspark/gguf section
   --mtp-source DIR   the draft layer's BF16 tensors from `mtp_fetch.py fetch --out DIR`; without it there is no drafter
@@ -311,6 +312,38 @@ def source_paths(given) -> list[Path]:
     return S.expand_shards(paths[0]) if len(paths) == 1 else paths
 
 
+def with_ple_from(tensors, kv, path, arch):
+    """Use a compatible Flash-Next pack's PLE tensor as a streamed GGUF-section input."""
+    from gguf_reader import GGML_TYPES, TensorInfo
+
+    name = "per_layer_token_embd.weight"
+    if arch.name != "qwen4exp":
+        raise S.ConvertError("--ple-from requires a Flash-Next GGUF")
+    donor = ModelFile(str(path))
+    meta = json.loads(donor.read("meta"))
+    donor_kv = meta.get("gguf_kv", {})
+    keys = {"general.architecture", "tokenizer.ggml.tokens", "tokenizer.ggml.token_type"}
+    keys.update(k for k in kv.keys() | donor_kv.keys() if k.startswith("qwen4exp.ple."))
+    for key in sorted(keys):
+        if kv.get(key) != donor_kv.get(key):
+            raise S.ConvertError(f"{path}: PLE metadata differs for {key}")
+    info = meta.get("tensors", {}).get(name)
+    if not info or info.get("type_id") not in (8, 6, 20, 30):
+        raise S.ConvertError(f"{path}: expected a Flash-Next Q8_0, Q5_0, IQ4_NL or BF16 PLE table")
+    tensor = TensorInfo(name, info["shape"], info["type_id"], GGML_TYPES[info["type_id"]], info["offset"])
+    start, length = donor.section(info.get("section", "gguf"))
+    size = tensor.expected_bytes()
+    if size != info["bytes"] or not size or tensor.offset < 0 or tensor.offset + size > length:
+        raise S.ConvertError(f"{path}: invalid PLE tensor range")
+    for index, (key, _, _, _, original) in enumerate(tensors):
+        if key == name:
+            if list(original.shape) != tensor.shape:
+                raise S.ConvertError(f"{path}: PLE tensor shape differs from the GGUF")
+            tensors[index] = (name, path, start + tensor.offset, size, tensor)
+            return
+    raise S.ConvertError(f"the GGUF has no {name} tensor")
+
+
 def convert(a) -> None:
     out = Path(a.out)
     partial = Path(str(out) + ".partial")
@@ -318,6 +351,7 @@ def convert(a) -> None:
         die(f"{out} exists (use --force to overwrite)")
     base = None
     dry = getattr(a, "dry_run", False)
+    ple_from = getattr(a, "ple_from", None)
     try:
         paths = source_paths(a.gguf)
     except S.ConvertError as e:
@@ -364,6 +398,8 @@ def convert(a) -> None:
         print("reading the source GGUFs ...", flush=True)
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset())
         kv, tensors = source_tensors(model, arch.own_sections)
+        if ple_from:
+            with_ple_from(tensors, kv, Path(ple_from), arch)
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
             arch.check(kv, own)
@@ -495,6 +531,8 @@ def convert(a) -> None:
                 **({"dspark": dspark_record(dspark)} if dspark else {}),
                 **({"dspark": base_meta["dspark"]} if base is not None and "dspark" in base_meta else {}),
             }
+            if ple_from:
+                meta["ple_from"] = source_record(Path(ple_from))
             if base is not None:
                 meta["sections_from"] = {"path": Path(a.sections_from).name, "size": Path(a.sections_from).stat().st_size,
                                          "fingerprint_sha256_first_last_64mib_and_size": fingerprint(Path(a.sections_from)),
@@ -761,8 +799,9 @@ def requant_dense(a) -> None:
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sections-from", metavar="PACK.basalt",
-                    help="with --checkpoint or --gguf: the drafter and vision projector come from this .basalt; everything "
-                         "else from the checkpoint or the GGUF")
+                    help="with --checkpoint or --gguf: copy drafter and vision sections from this .basalt")
+    ap.add_argument("--ple-from", metavar="PACK.basalt",
+                    help="with a Flash-Next --gguf: copy the PLE table from this compatible pack")
     ap.add_argument("--gguf", action="append", metavar="FILE",
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
@@ -797,6 +836,10 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size and write nothing")
     a = ap.parse_args()
+    if a.ple_from and (not a.gguf or a.checkpoint or a.into or a.requant_dense_q6k):
+        ap.error("--ple-from requires a Flash-Next GGUF conversion")
+    if a.ple_from and not Path(a.ple_from).is_file():
+        ap.error(f"missing input: {a.ple_from}")
     if a.into or a.roll_back or a.undo_dir:
         if not a.into or not a.undo_dir or bool(a.dspark) == a.roll_back or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k:
             ap.error("--into takes --undo-dir and either --dspark or --roll-back, and nothing else")
