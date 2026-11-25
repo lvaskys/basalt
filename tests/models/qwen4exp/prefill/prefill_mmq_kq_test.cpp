@@ -11,7 +11,7 @@
 // by rounding (MMQ's stream-k split and tile width follow the launch's size, for every format; H's int8 rounding can
 // carry that to one int8 step of an H value), at most a tenth of MMQ's worst-row error against the reference.  Part 2 (timing, --bench): one group of 16 experts at 64-640 rows each, the FP16 path against MMQ
 // (with its gathers, and its products alone), microseconds per expert and the achieved int8/fp16 TFLOP/s.
-// --trellis exercises folded TQ2_T and TQP5/6/7. --ampere runs those MMQ cases on a visible Ampere peer.
+// --trellis exercises folded TQ2_T, TQK6/TQK7 and TQP5/6/7. --ampere runs those MMQ cases on a visible Ampere peer.
 // --no-ref, --bench. Exit 77 without the requested CUDA device.
 #include "basalt/kernels/cpu/hadamard.hpp"
 #include "basalt/kernels/cpu/tq_cpu.hpp"
@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -263,7 +264,8 @@ void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const
         for (size_t i = j0; i <= j; ++i) maxr = std::max<int64_t>(maxr, r.cnt[(size_t) order[i]]);
         if (!direct) {
             ck(cudaMemsetAsync(b.grp_gu.as<uint8_t>() + (size_t) ngx * gub, 0, 4096, s), "tail");
-            ck(cudaMemsetAsync(b.grp_d.as<uint8_t>() + (size_t) ngx * db, 0, 4096, s), "tail");
+            // A folded down tile ends after five blocks. A read of the absent block would see a NaN scale.
+            ck(cudaMemsetAsync(b.grp_d.as<uint8_t>() + (size_t) ngx * db, p.folded ? 0xff : 0, 4096, s), "tail");
         }
         const uint8_t* b0 = blob[(size_t) order[j0]];
         mmq::Product gu;
@@ -548,8 +550,10 @@ void bench_pair(const Pair& p, bool test_f16, cudaStream_t s) {
     constexpr int E = GROUP;
     const Geo geo(p);
     std::mt19937 rng(5 + (unsigned) p.gu);
-    // the experts at a fixed stride (the "direct" layout), each blob 256-byte aligned
-    const size_t stride = (geo.bytes + 255) / 256 * 256;
+    // Direct expert offsets are in blocks of each product's format as well as 256-byte aligned.
+    const size_t align = p.folded ? std::lcm(size_t{256}, std::lcm(kernels::iq_row_bytes(p.gu, HAD_BLOCK),
+                                                                 kernels::iq_row_bytes(p.d, HAD_BLOCK))) : 256;
+    const size_t stride = (geo.bytes + align - 1) / align * align;
     Dev blobs(stride * E + 4096);
     ck(cudaMemset(blobs.p, 0, stride * E + 4096), "zero");
     std::vector<const uint8_t*> blob((size_t) E);
@@ -635,6 +639,7 @@ int main(int argc, char** argv) {
                               {GGML_TYPE_Q2_K, GGML_TYPE_Q8_0, "Q2_K / Q8_0"},
                               {GGML_TYPE_Q3_K, GGML_TYPE_Q8_0, "Q3_K / Q8_0"}};
         const Pair folded[] = {{GGML_TYPE_TQ2_T, GGML_TYPE_TQ2_T, "TQ2_T folded", true},
+                               {GGML_TYPE_TQK6, GGML_TYPE_TQK7, "TQK6/TQK7 folded", true},
                                {GGML_TYPE_TQP5, GGML_TYPE_TQP5, "TQP5 folded", true},
                                {GGML_TYPE_TQP6, GGML_TYPE_TQP6, "TQP6 folded", true},
                                {GGML_TYPE_TQP7, GGML_TYPE_TQP7, "TQP7 folded", true}};

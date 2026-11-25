@@ -257,7 +257,7 @@ std::string dec_moe_peer_diag(const uint32_t* d) {
 
 DmPeerKernel dec_moe_peer_kernel(int gu_type) {
     switch (gu_type) {
-#define DM_TRELLIS_KIND(T) case T: return DmPeerKernel::Trellis;
+#define DM_TRELLIS_KIND(TG, TD) case TG: return DmPeerKernel::Trellis;
         DM_TRELLIS(DM_TRELLIS_KIND)
 #undef DM_TRELLIS_KIND
         case 42: return DmPeerKernel::Q2;
@@ -266,9 +266,17 @@ DmPeerKernel dec_moe_peer_kernel(int gu_type) {
 }
 
 bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) {
-    if (dec_moe_peer_kernel(gu_type) == DmPeerKernel::Trellis)
-        return gu_type == d_type && (up_type < 0 || up_type == gu_type) && n_ff == 640 && n_embd > 0 &&
-               n_embd % kDmThreads == 0 && !iq_old_kernels() && !native_grouped_v1();
+    if (dec_moe_peer_kernel(gu_type) == DmPeerKernel::Trellis) {
+        if ((up_type >= 0 && up_type != gu_type) || n_ff != 640 || n_embd <= 0 ||
+            n_embd % kDmThreads != 0 || iq_old_kernels() || native_grouped_v1() || d_type < 0 || d_type >= 256)
+            return false;
+        switch (gu_type * 256 + d_type) {
+#define DM_TRELLIS_OK(TG, TD) case TG * 256 + TD: return true;
+            DM_TRELLIS(DM_TRELLIS_OK)
+#undef DM_TRELLIS_OK
+            default: return false;
+        }
+    }
     if (up_type >= 0 && up_type != gu_type) {
         bool mix = false;
         switch ((gu_type * 100 + up_type) * 100 + d_type) {

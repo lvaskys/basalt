@@ -115,9 +115,12 @@ const MmqPlan& mmq_plan() {
         const int64_t layers = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
         p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
         p.fallback = !on || layers <= 0;
+        const auto tqk = [](int type) { return type == GGML_TYPE_TQK6 || type == GGML_TYPE_TQK7; };
         for (int64_t l = 0; on && l < layers; ++l) {
             const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
             const int ut = lay.native ? lay.fmt[(size_t) l].up_type : 42;
+            // TQK's FP16 codebook and activation precision preserve the prompt's routing and logits.
+            if (tqk(gt) || tqk(ut) || tqk(dt)) { p.fallback = true; continue; }
             // a tile on every GPU for these shapes (gate+up: 1280 rows, or 640 each when their types differ; down: N
             // rows), else the FP16 path
             if (!mmq::fits(gt, ut == gt ? 1280 : 640) || !mmq::fits(ut, 640) || !mmq::fits(dt, N)) {
@@ -361,6 +364,11 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
 }
 
 int64_t Prefill::chunk() const { return impl_->T; }
+
+bool Prefill::layer_uses_mmq(int64_t layer) {
+    const auto& plan = mmq_plan();
+    return layer >= 0 && (size_t) layer < plan.layer.size() && plan.layer[(size_t) layer];
+}
 
 void Prefill::set_pinned_share(double share) { g_pinned_share = share; }
 void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }

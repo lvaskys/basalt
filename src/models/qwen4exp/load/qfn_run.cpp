@@ -1,5 +1,6 @@
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
 #include "basalt/core/shipped_profiles.hpp"
+#include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/platform/file.hpp"
 #include "context.hpp"
@@ -286,9 +287,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                          basalt::ggml_type_name((uint32_t) f.d_type), (long long) l, (long long) e,
                          basalt::kernels::dec_moe_formats_ok(f)
                              ? "device-planned tail + grouped kernels" : "grouped kernels",
-                         basalt::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) && basalt::prefill::mmq::fits(f.up_type, 2 * f.n_ff) &&
-                                 basalt::prefill::mmq::fits(f.d_type, f.n_embd)
-                             ? "MMQ" : "dequant GEMM");
+                         basalt::prefill::Prefill::layer_uses_mmq(l) ? "MMQ" : "dequant GEMM");
             l = e + 1;
         }
     }

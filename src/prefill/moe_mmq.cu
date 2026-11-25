@@ -159,6 +159,8 @@ void with_type(ggml_type t, F&& f) {
         case GGML_TYPE_Q6_K: f(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{}); break;
         case GGML_TYPE_NVFP4: f(std::integral_constant<ggml_type, GGML_TYPE_NVFP4>{}); break;
         case GGML_TYPE_TQ2_T: f(std::integral_constant<ggml_type, GGML_TYPE_TQ2_T>{}); break;
+        case GGML_TYPE_TQK6: f(std::integral_constant<ggml_type, GGML_TYPE_TQK6>{}); break;
+        case GGML_TYPE_TQK7: f(std::integral_constant<ggml_type, GGML_TYPE_TQK7>{}); break;
         case GGML_TYPE_TQP5: f(std::integral_constant<ggml_type, GGML_TYPE_TQP5>{}); break;
         case GGML_TYPE_TQP6: f(std::integral_constant<ggml_type, GGML_TYPE_TQP6>{}); break;
         case GGML_TYPE_TQP7: f(std::integral_constant<ggml_type, GGML_TYPE_TQP7>{}); break;
@@ -198,7 +200,8 @@ bool supported(int t) {
         case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K:   // the UD packs' 2- and 3-bit K-quant layers
         case GGML_TYPE_Q6_K:   // the UD-Q5_K_XL and UD-Q6_K_XL gate/up
         case GGML_TYPE_NVFP4:  // the products leave out the per-expert tail scales (see swiglu)
-        case GGML_TYPE_TQ2_T: case GGML_TYPE_TQP5: case GGML_TYPE_TQP6: case GGML_TYPE_TQP7:
+        case GGML_TYPE_TQ2_T: case GGML_TYPE_TQK6: case GGML_TYPE_TQK7:
+        case GGML_TYPE_TQP5: case GGML_TYPE_TQP6: case GGML_TYPE_TQP7:
             return true;
         default:
             return false;

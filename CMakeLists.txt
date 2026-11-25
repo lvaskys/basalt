@@ -423,6 +423,8 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/prefill/mmq/instances/mmq_iq4_nl.cu
     src/prefill/mmq/instances/mmq_nvfp4.cu
     src/prefill/mmq/instances/mmq_tq2_t.cu
+    src/prefill/mmq/instances/mmq_tqk6.cu
+    src/prefill/mmq/instances/mmq_tqk7.cu
     src/prefill/mmq/instances/mmq_tqp5.cu
     src/prefill/mmq/instances/mmq_tqp6.cu
     src/prefill/mmq/instances/mmq_tqp7.cu
@@ -1631,7 +1633,7 @@ if(BUILD_TESTING)
 endif()
 # MMQ (ggml-cuda) for the prompt path's experts: the kernel, one instance per format the packs use, and the
 # activation quantizer; mmq_host.cu holds its few host symbols
-set(_mmq_types q2_0 iq1_s iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q8_0 q5_0 q5_1 q2_k q3_k q4_k q5_k q6_k nvfp4 tq2_t tqp5 tqp6 tqp7)
+set(_mmq_types q2_0 iq1_s iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q8_0 q5_0 q5_1 q2_k q3_k q4_k q5_k q6_k nvfp4 tq2_t tqk6 tqk7 tqp5 tqp6 tqp7)
 # the Q2_0 pack's prompt experts on the engine's own int8 kernels (moe_fused.cu)
 add_library(mmq STATIC src/prefill/moe_mmq.cu
             src/prefill/mmq/mmq_host.cu src/prefill/mmq/quantize.cu)

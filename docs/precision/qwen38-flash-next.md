@@ -24,7 +24,7 @@ build. Geometry: 2560 hidden, 4 hyper-connection streams, 48 layers (36 GDN, 12 
 | Stage | Format | Arithmetic |
 |---|---|---|
 | Routed experts (GGUF packs) | GGUF blocks, byte for byte; mixed types across layers, and within one (UD-IQ1_S: IQ2_S gate, IQ2_XXS up) | q8_1 activations, dp4a or int8 mma, fp32 scales |
-| Routed experts (Gyro) | APR trellis blocks of 128 weights. Gyro-L uses TQP5, TQP6 and TQP7. Gyro-M uses TQ2_T. | int8 codebook and Q8_1 activations on the GPU, int16 codebook and Q8_0 activations on the CPU |
+| Routed experts (Gyro) | APR trellis blocks of 128 weights. Gyro-L uses TQP5, TQP6 and TQP7. Gyro-M uses TQ2_T. Gyro-S uses TQK6 gate/up and TQK7 down. | int8 codebook and Q8_1 activations on the GPU, int16 codebook and Q8_0 activations on the CPU |
 | Routed experts (NVFP4) | NVIDIA's E2M1 codes and UE4M3 scales, 4.5 bits/weight; FP32 tail `{s_gate, s_up, s_down}` | q8_1 activations, exact int32 per 16-value sub-block, fp32 scales; tails applied in fp32 |
 | Dense projections (attention, GDN qkv/z/out, QSA) | Q8_0 (or Q6_K in the NVFP4 pack; Q4_K/Q5_K/Q6_K in others) | q8_1 activations, int8 tensor-core dot, exact int32 per 32 block |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored | fp32 activations and sums |
@@ -45,8 +45,9 @@ which experts sit where changes the last bits. Pin `--adapt-swaps 0 --peer-adapt
 
 Folded Gyro experts use `experts.hadamard` to transform both inputs in FP32 before activation quantization. Gate and up
 share the rotation of the routed activation. The down projection rotates the SwiGLU output. With a peer card, the
-device-planned tail supports TQ2_T, TQP5, TQP6 and TQP7 when gate, up and down use the same format within a layer. The
-router publishes rotated activations for the GPU experts and FP32 inputs for the CPU pool, which applies its own rotation. CUDA0 can
+device-planned tail supports TQ2_T, TQP5, TQP6 and TQP7 when gate, up and down use the same format within a layer. It
+also supports Gyro-S's mixed TQK6/TQK7 layout. The router publishes rotated activations for the GPU experts and FP32
+inputs for the CPU pool, which applies its own rotation. CUDA0 can
 stage a share of the RAM misses over PCIe while a persistent kernel runs the peer's experts, including on Ampere.
 
 ### Prefill
@@ -58,7 +59,8 @@ scores the decode path.
 |---|---|---|
 | Dense projections | fp16 weights and activations, cuBLAS, fp32 accumulate | fp16 activations |
 | Routed experts, MMQ | q8_1 activations, int8 mma | int8 activation rounding (every MMQ format) |
-| Routed experts, Gyro (TQ2_T and TQP5/6/7) | MMQ with the int8 trellis codebook and q8_1 activations on both GPUs where peer prefill applies | Gate/up inputs rotate once per token in FP32 before gathering. SwiGLU outputs rotate before the down product's q8_1 quantization. |
+| Routed experts, Gyro-M and Gyro-L (TQ2_T and TQP5/6/7) | MMQ with the int8 trellis codebook and q8_1 activations on both GPUs where peer prefill applies | Gate/up inputs rotate once per token in FP32 before gathering. SwiGLU outputs rotate before the down product's q8_1 quantization. |
+| Routed experts, Gyro-S (TQK6 and TQK7) | FP16 dequantization and cuBLAS on the primary | The FP16 gate/up inputs and SwiGLU outputs rotate before their GEMMs. TQK MMQ kernels are covered by parity tests. The prompt planner keeps FP16 for these formats because MMQ changed the logit distribution on a fixed coding trace. |
 | Routed experts, FP4 tensor cores (NVFP4, chunks of 1,024 or more) | E2M1 activations with a UE4M3 scale per 16 values and one fp32 scale per token; `mma kind::mxf4nvf4` | W4A4; numerics change against MMQ |
 | Routed experts, CPU pool (chunks under 6,144 tokens) | ggml dot products, the same as decode's RAM tier | the CPU rounding above |
 | Attention | int8 and fp16 KV: q and p in fp16, one fp16 mma, fp32 accumulate (q4_0 KV: hi + lo fp16 parts) | output within 1.5e-3 of an FP64 reference |
@@ -147,6 +149,11 @@ a uniform layer's rows): PPL 3.4049, KLD 0.2676, top-1 82.76% (100 chunks, T 3, 
 The Q5_0 rows: KLD 0.0943 against 0.0948 on UD-Q3_K_XL, 0.1520 against 0.1517 on UD-Q2_K_XL, tiers auto-sized. The
 device-planned tail runs only when every layer's expert formats are in it, so on these packs the decode rounding moves as well as
 the prompt's.
+
+On Signal-2 Gyro-S, device-planned decode matched the grouped reference on 324 fixed-token logit rows with pinned
+expert placement. The TQK MMQ trial improved 8K prefill from 378 to 487 tokens/s at 145 W + 130 W.
+On 48 forced continuation tokens after an 8K coding trace, it gave mean KLD 0.064 and 24.2% higher perplexity than the
+same pack with FP16 prefill, so TQK prompt processing retains FP16.
 
 ## 6-bit dense projections
 

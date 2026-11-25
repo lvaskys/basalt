@@ -1104,13 +1104,14 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
 // the mixed gate/up layers (GU_MIX) as (gate, up, down)
 #define DM_MIX(X) X(22, 16, 42)
 
-// The Gyro packs use one trellis format for gate, up and down in a layer.
-#define DM_TRELLIS(X) X(144) X(147) X(148) X(149)
+// Folded trellis pairs with a common gate/up format.
+#define DM_TRELLIS(X) X(144, 144) X(145, 146) X(147, 147) X(148, 148) X(149, 149)
 
 __device__ void dm_experts_trellis(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,
                                    float* out, unsigned int* done, int b, int nb, const DmWatch* watch = nullptr) {
-    switch (L.gu_type) {
-#define DM_TRELLIS_CASE(T) case T: dm_experts<T, T>(sm, xq, L, gate, up, out, done, b, nb, false, watch); break;
+    switch (L.gu_type * 256 + L.d_type) {
+#define DM_TRELLIS_CASE(TG, TD) \
+        case TG * 256 + TD: dm_experts<TG, TD>(sm, xq, L, gate, up, out, done, b, nb, false, watch); break;
         DM_TRELLIS(DM_TRELLIS_CASE)
 #undef DM_TRELLIS_CASE
         default: break;

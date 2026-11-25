@@ -82,6 +82,8 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_NVFP4:
         case GGML_TYPE_TQ2_T:
+        case GGML_TYPE_TQK6:
+        case GGML_TYPE_TQK7:
         case GGML_TYPE_TQP5:
         case GGML_TYPE_TQP6:
         case GGML_TYPE_TQP7:
@@ -256,7 +258,7 @@ template <ggml_type type, int J, bool fallback>
 static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_funcs() {
     if constexpr (mmq_trellis(type)) {
         return ggml_cuda_mmq_util_funcs(
-            ggml_cuda_mmq_load_tiles_trellis<type, J, fallback>,
+            nullptr,  // the trellis loader also needs the number of valid blocks in the K tile
             ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
             ggml_cuda_mmq_write_back_mma<type, J, fallback>);
     }
@@ -405,7 +407,12 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-        load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
+        if constexpr (mmq_trellis(type)) {
+            ggml_cuda_mmq_load_tiles_trellis<type, J, fallback>(
+                x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x, kb0_stop - kb0);
+        } else {
+            load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
+        }
         {
             const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
 #pragma unroll
@@ -1076,6 +1083,8 @@ MMQ_INSTANCES(extern, GGML_TYPE_IQ4_NL);
 MMQ_INSTANCES(extern, GGML_TYPE_IQ4_XS);
 MMQ_INSTANCES(extern, GGML_TYPE_NVFP4);
 MMQ_INSTANCES(extern, GGML_TYPE_TQ2_T);
+MMQ_INSTANCES(extern, GGML_TYPE_TQK6);
+MMQ_INSTANCES(extern, GGML_TYPE_TQK7);
 MMQ_INSTANCES(extern, GGML_TYPE_TQP5);
 MMQ_INSTANCES(extern, GGML_TYPE_TQP6);
 MMQ_INSTANCES(extern, GGML_TYPE_TQP7);

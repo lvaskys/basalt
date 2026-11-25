@@ -214,6 +214,8 @@ MMQ_TYPE_TRAITS(GGML_TYPE_IQ4_NL, QK4_NL, QR4_NL, QI4_NL, block_iq4_nl);
 MMQ_TYPE_TRAITS(GGML_TYPE_IQ4_XS, QK_K, QR4_XS, QI4_XS, block_iq4_xs);
 MMQ_TYPE_TRAITS(GGML_TYPE_NVFP4, QK_NVFP4, QR_NVFP4, QI_NVFP4, block_nvfp4);
 MMQ_TYPE_TRAITS(GGML_TYPE_TQ2_T, QK_TQ2_T, 4, QK_TQ2_T / 4, block_tq2_t);
+MMQ_TYPE_TRAITS(GGML_TYPE_TQK6, QK_TQK, 4, QK_TQK / 4, block_tqk6);
+MMQ_TYPE_TRAITS(GGML_TYPE_TQK7, QK_TQK, 4, QK_TQK / 4, block_tqk7);
 MMQ_TYPE_TRAITS(GGML_TYPE_TQP5, QK_TQP, 4, QK_TQP / 4, block_tqp5);
 MMQ_TYPE_TRAITS(GGML_TYPE_TQP6, QK_TQP, 4, QK_TQP / 4, block_tqp6);
 MMQ_TYPE_TRAITS(GGML_TYPE_TQP7, QK_TQP, 4, QK_TQP / 4, block_tqp7);
@@ -221,7 +223,7 @@ MMQ_TYPE_TRAITS(GGML_TYPE_TQP7, QK_TQP, 4, QK_TQP / 4, block_tqp7);
 #undef MMQ_TYPE_TRAITS
 
 static constexpr __host__ __device__ bool mmq_trellis(ggml_type type) {
-    return type == GGML_TYPE_TQ2_T || type == GGML_TYPE_TQP5 || type == GGML_TYPE_TQP6 || type == GGML_TYPE_TQP7;
+    return type >= GGML_TYPE_TQ2_T && type <= GGML_TYPE_TQP7;
 }
 
 // The device properties the MMQ launch code reads.

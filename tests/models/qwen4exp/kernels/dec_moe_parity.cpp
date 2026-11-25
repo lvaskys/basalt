@@ -4,7 +4,7 @@
 //     build/dec_moe_parity --nvfp4 [--bench | --stress N]   (synthetic NVFP4 experts with their scale tail, no GGUF)
 //     build/dec_moe_parity --kq [--bench]        (synthetic Q4_K / Q5_K / Q6_K gate/up with Q5_1 / Q8_0 down, and
 //                                                 IQ2_XXS / IQ2_S / IQ3_XXS / IQ4_XS gate/up with Q5_0 down, no GGUF)
-//     build/dec_moe_parity --gyro [--bench]      (synthetic folded TQ2_T and TQP5/6/7 at the model's geometry)
+//     build/dec_moe_parity --gyro [--bench]      (synthetic folded TQ2_T, TQK6/TQK7 and TQP5/6/7)
 //
 // Per layer (default: one of each gate/up + down format pair):
 //   peer math   the persistent kernel's work items (dec_moe_peer_math_test) vs native_expert_grouped, every card
@@ -159,10 +159,17 @@ std::vector<uint8_t> kq_blobs(const K::NativeExpertLayout& L, int nx, std::mt199
 std::vector<uint8_t> trellis_blobs(const K::NativeExpertLayout& L, int nx, std::mt19937& rng) {
     std::vector<uint8_t> b((size_t) nx * L.bytes);
     for (auto& byte : b) byte = (uint8_t) rng();
-    const size_t block_bytes = K::iq_row_bytes(L.gu_type, 128);
-    for (size_t off = 0; off < b.size(); off += block_bytes) {
-        const uint16_t scale = (uint16_t) ((7 + rng() % 4) << 10 | (rng() & 1023));
-        std::memcpy(b.data() + off, &scale, sizeof scale);
+    auto scales = [&](uint8_t* weights, size_t bytes, int type) {
+        const size_t block_bytes = K::iq_row_bytes(type, 128);
+        for (size_t off = 0; off < bytes; off += block_bytes) {
+            const uint16_t scale = (uint16_t) ((7 + rng() % 4) << 10 | (rng() & 1023));
+            std::memcpy(weights + off, &scale, sizeof scale);
+        }
+    };
+    for (int x = 0; x < nx; ++x) {
+        uint8_t* expert = b.data() + (size_t) x * L.bytes;
+        scales(expert, L.down_off, L.gu_type);
+        scales(expert + L.down_off, L.bytes - L.down_off, L.d_type);
     }
     return b;
 }
@@ -563,9 +570,10 @@ int main(int argc, char** argv) {
         auto_layers = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}; stress_n = 0;
     }
     if (gyro) {
-        for (int t : {144, 147, 148, 149}) {
+        const std::pair<int, int> trellis[] = {{144, 144}, {147, 147}, {148, 148}, {149, 149}, {145, 146}};
+        for (auto pair : trellis) {
             const int l = (int) auto_layers.size();
-            fmt[l] = {t, t};
+            fmt[l] = pair;
             auto_layers.push_back(l);
         }
         stress_n = 0;
