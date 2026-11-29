@@ -328,6 +328,36 @@ class ConvertTest(unittest.TestCase):
         self.assertEqual(meta["vision"], json.loads(base.read("meta"))["vision"])
         self.assertEqual(m.read("experts.layout").decode().splitlines()[1].split()[:3], ["0", "14", "8"])
 
+    def test_add_donor_ple_when_gguf_has_no_table(self):
+        name = "per_layer_token_embd.weight"
+        kv = {"general.architecture": "qwen4exp", "tokenizer.ggml.tokens": TOKENS,
+              "qwen4exp.embedding_length_per_layer_input": 32,
+              "qwen4exp.ple.head_offsets": [0, 2], "qwen4exp.ple.head_vocab_sizes": [2, 3]}
+        source = GGUFWriter()
+        for key, value in kv.items():
+            source.add(key, value, "array:u64" if key.startswith("qwen4exp.ple.") else None)
+        for layer in range(N_LAYERS):
+            source.add_f32(f"blk.{layer}.ffn_gate_inp.weight", self.router)
+        for (layer, role), weights in self.experts.items():
+            source.add_f32(f"blk.{layer}.ffn_{role}_exps.weight", weights)
+        gguf = source.write(self.t / "no-ple.gguf")
+        donor = self.t / "ple.basalt"
+        data = bytes(range(34)) * 6  # five addressable Q8_0 rows and one padding row
+        meta = {"gguf_kv": kv, "tensors": {name: {"type_id": 8, "shape": [32, 6], "offset": 0, "bytes": len(data)}}}
+        writer = ModelWriter(str(donor))
+        writer.add_bytes("gguf", data)
+        writer.add_bytes("meta", json.dumps(meta).encode())
+        writer.close()
+
+        convert.convert(self.args(gguf=[str(gguf)], ple_from=str(donor)))
+        pack = self.model()
+        output_meta = json.loads(pack.read("meta"))
+        tensor = output_meta["tensors"][name]
+        self.assertEqual(output_meta["ple_from"]["path"], donor.name)
+        self.assertEqual((tensor["type"], tensor["shape"]), ("Q8_0", [32, 6]))
+        offset = tensor["offset"]
+        self.assertEqual(pack.read("gguf")[offset:offset + tensor["bytes"]], data)
+
     def test_help(self):
         r = subprocess.run([sys.executable, str(Path(convert.__file__)), "--help"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0)

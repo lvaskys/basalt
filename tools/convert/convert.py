@@ -16,7 +16,7 @@ Inputs
                      (BASE's vocabulary must be the GGUF's); replaces --mmproj, --mtp-*, --draft-vocab and --dspark. A
                      tensor with a section of its own (the Engram table) whose shard stops after its header is copied
                      from BASE's section of the same tensor
-  --ple-from PLE.basalt  with a Flash-Next GGUF: copy the compatible n-gram table from PLE, independently of BASE
+  --ple-from PLE.basalt  with a Flash-Next GGUF: supply or replace the n-gram table from PLE, independently of BASE
   --mmproj FILE      the vision projector GGUF (required unless --no-vision)
   --dspark FILE      deepseek41 only: the DSpark drafter GGUF, stored whole as the dspark/gguf section
   --mtp-source DIR   the draft layer's BF16 tensors from `mtp_fetch.py fetch --out DIR`; without it there is no drafter
@@ -322,7 +322,8 @@ def with_ple_from(tensors, kv, path, arch):
     donor = ModelFile(str(path))
     meta = json.loads(donor.read("meta"))
     donor_kv = meta.get("gguf_kv", {})
-    keys = {"general.architecture", "tokenizer.ggml.tokens", "tokenizer.ggml.token_type"}
+    dim_key = "qwen4exp.embedding_length_per_layer_input"
+    keys = {"general.architecture", "tokenizer.ggml.tokens", "tokenizer.ggml.token_type", dim_key}
     keys.update(k for k in kv.keys() | donor_kv.keys() if k.startswith("qwen4exp.ple."))
     for key in sorted(keys):
         if kv.get(key) != donor_kv.get(key):
@@ -335,13 +336,23 @@ def with_ple_from(tensors, kv, path, arch):
     size = tensor.expected_bytes()
     if size != info["bytes"] or not size or tensor.offset < 0 or tensor.offset + size > length:
         raise S.ConvertError(f"{path}: invalid PLE tensor range")
+    part = (name, path, start + tensor.offset, size, tensor)
     for index, (key, _, _, _, original) in enumerate(tensors):
         if key == name:
             if list(original.shape) != tensor.shape:
                 raise S.ConvertError(f"{path}: PLE tensor shape differs from the GGUF")
-            tensors[index] = (name, path, start + tensor.offset, size, tensor)
+            tensors[index] = part
             return
-    raise S.ConvertError(f"the GGUF has no {name} tensor")
+
+    offsets = kv.get("qwen4exp.ple.head_offsets", [])
+    counts = kv.get("qwen4exp.ple.head_vocab_sizes", [])
+    if not kv.get(dim_key) or not offsets or len(offsets) != len(counts):
+        raise S.ConvertError(f"the GGUF lacks PLE geometry needed to add {name}")
+    # The stored table may have padding after the final addressable row.
+    min_rows = max(offset + count for offset, count in zip(offsets, counts))
+    if len(tensor.shape) != 2 or tensor.shape[0] != kv[dim_key] or tensor.shape[1] < min_rows:
+        raise S.ConvertError(f"{path}: PLE tensor shape differs from the GGUF metadata")
+    tensors.append(part)
 
 
 def convert(a) -> None:
@@ -801,7 +812,7 @@ def main():
     ap.add_argument("--sections-from", metavar="PACK.basalt",
                     help="with --checkpoint or --gguf: copy drafter and vision sections from this .basalt")
     ap.add_argument("--ple-from", metavar="PACK.basalt",
-                    help="with a Flash-Next --gguf: copy the PLE table from this compatible pack")
+                    help="with a Flash-Next --gguf: supply or replace the PLE table from this compatible pack")
     ap.add_argument("--gguf", action="append", metavar="FILE",
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
