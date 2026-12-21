@@ -148,23 +148,23 @@ size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
     return std::max(mx::act_bytes((int64_t) rows * g.n_used, g.n_ff_exp), mx::act_bytes(rows, g.n_ff));
 }
 
-void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
-                     const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
-                     int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down, bool down_sectors,
-                     const float* rw) {
-    const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
-    bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
-    mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
+// A tile keeps absolute pair indices and the full layer's hidden-plane stride.
+static void sorted_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
+                            const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, int rows,
+                            int first, int n, int64_t pairs, int64_t max_pairs, float* out, cudaStream_t st,
+                            bool colmajor_down, bool down_sectors, const float* rw) {
+    const int LT = g.n_latent, F = g.n_ff_exp;
+    mx::plan_blocks_w4(b.bounds + first, n, b.blk, st);
     mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
-    up.blobs = up_blobs;
+    up.blobs = up_blobs + first;
     up.w_rows = F;
     up.w_cols = LT;
-    up.n = NE;
+    up.n = n;
     up.act = xq_lat;
     up.act_rows = lat_rows;
-    up.bounds = b.bounds;
+    up.bounds = b.bounds + first;
     up.blk_off = b.blk;
-    up.blocks = mx::max_blocks_w4(max_pairs, NE);
+    up.blocks = mx::max_blocks_w4(pairs, n);
     up.ids = b.tok;
     up.w_mxfp4 = true;
     up.relu2_act = b.xq_h;   // the squared ReLU rounded to MXFP8 in the product's epilogue: H never lands in FP32
@@ -175,7 +175,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     dn.relu2_act = nullptr;
     dn.colmajor_w4 = colmajor_down;
     dn.down_sectors = down_sectors;
-    dn.blobs = dn_blobs;
+    dn.blobs = dn_blobs + first;
     dn.w_rows = LT;
     dn.w_cols = F;
     dn.act = b.xq_h;
@@ -192,6 +192,16 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     mx::run(dn, st);
 }
 
+void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
+                     const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
+                     int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down, bool down_sectors,
+                     const float* rw) {
+    const int NE = g.n_expert;
+    bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
+    sorted_products(g, b, up_blobs, dn_blobs, xq_lat, lat_rows, rows, 0, NE, max_pairs, max_pairs, out, st,
+                    colmajor_down, down_sectors, rw);
+}
+
 void PromptPath::quantize_latent(const float* lat, int rows, cudaStream_t st) {
     const int LT = m_.geo().n_latent;
     mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
@@ -200,12 +210,54 @@ void PromptPath::quantize_latent(const float* lat, int rows, cudaStream_t st) {
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert;
+    const auto up = reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE);
+    const auto dn = reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE);
+    const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
+    if (tile_) {
+        mx::quantize_tokens(lat, rows, g.n_latent, g.n_latent, groups_[current_].latent, st);
+        bk::moe_sort(ids, rows, g.n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, nullptr, st);
+        groups_[current_].rows = rows;
+        const auto bounds = [&](int s) { return offsets_.data() + (size_t) s * (NE + 1); };
+        if (cudaMemcpyAsync(bounds(current_), eb_.bounds, (NE + 1) * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess)
+            throw std::runtime_error("cannot read the prompt's routed expert bounds");
+        if (hold_) return;
+        // Stage the union of the active experts. Each chunk keeps its own absolute
+        // pair indices and output rows until its mixer can consume them.
+        auto it = ram_[l].begin();
+        const auto stage_tile = [&](int t) {
+            active_.clear();
+            for (; it != ram_[l].end() && it->expert < (t + 1) * tile_; ++it)
+                for (int s = 0; s <= current_; ++s)
+                    if (bounds(s)[it->expert] != bounds(s)[it->expert + 1]) {
+                        active_.push_back(*it);
+                        break;
+                    }
+            std::string err;
+            if (!issue(l, rows, err, t & 1)) throw std::runtime_error(err);
+        };
+        stage_tile(0);
+        for (int first = 0, t = 0; first < NE; first += tile_, ++t) {
+            const int n = std::min(tile_, NE - first);
+            if (first + n < NE) stage_tile(t + 1);
+            cudaStreamWaitEvent(st, copied_[t & 1], 0);
+            for (int s = 0; s <= current_; ++s) {
+                const Group& group = groups_[s];
+                const int count = bounds(s)[first + n] - bounds(s)[first];
+                if (count)
+                    sorted_products(g, group.products, up, dn, group.latent, group.rows, group.rows, first, n, count,
+                                    (int64_t) group.rows * g.n_used, group.out, st, colmajor_dn,
+                                    m_.tier() && m_.tier()->fmt(l).down_sectors, nullptr);
+            }
+            cudaEventRecord(done_[t & 1], st);
+        }
+        return;
+    }
     if (!lat_ready) quantize_latent(lat, rows, st);
     if (staging_ && routed_) return experts_routed(l, lat, ids, rows, out, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
-    const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
-    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
+    expert_products(g, eb_, up, dn, route_act_, rows, ids, rows,
                     (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
     if (l == 0) pass_rows_ += rows;
     if (staging_ && !hold_ && l + 1 == g.n_moe && pass_timed_ && cudaEventRecord(pass_ev_[1], st) == cudaSuccess) timed_rows_ = pass_rows_;

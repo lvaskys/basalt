@@ -674,7 +674,11 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         // so mid()'s latent_combine(..., w.latn) would overwrite w.xf before adapted_mlp() reads it.
         const bool scan_beside = !fork && b.b.kind == Kind::Gdp && prompt_->own_scan_bufs() &&
                                  !touched(w, At::Up) && !touched(w, At::Down);
-        if (b.moe.layer >= 0) {
+        if (b.moe.layer >= 0 && only_block >= 0 && prompt_->tiled_pass()) {
+            // Combine the routed rows before the mixer reuses their scratch.
+            moe_finish(w, b.moe, rows, true, w.routed);
+            step(attn, {}, 1);
+        } else if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
             if (fork) {
                 const bool route_first = !m_.experts()->all_on_card();

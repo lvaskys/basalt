@@ -116,10 +116,13 @@ public:
     int tail_stream_rows() const { return tail_streams_ ? tail_rows_ : 0; }
     /// The work's streams and rows to chunk `s` of the pass.
     void use(int s);
-    /// Keep each layer's staging after its experts run: every chunk of a pass but its last.
+    /// A tiled pass shares each bank across chunks, so route them all before consuming the first output.
+    bool tiled_pass() const { return tile_ && pass_cap() > 1; }
+    /// Hold a tile's products until the last route, or a whole layer's staging until the last product.
     void hold(bool h) { hold_ = h; }
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
+    bool cancel_tiles(cudaStream_t st, std::string& err) { return !tile_ || end(st, err); }
     /// Restore borrowed expert storage and publish the tables after a prompt, image or KV allocation.
     /// A nested loan restores only the arena mapped when that specific operation began.
     bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1);
@@ -206,7 +209,22 @@ private:
                  bool accumulate, cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
-    bool issue(int l, int rows, std::string& err);
+    bool issue(int l, int rows, std::string& err, int bank = -1);
+    bool plan_peer_tiles(int rows, int want, int most, uint64_t avail, int& pass, std::string& err);
+    bool alloc_pass(int pass, int tail_rows, std::string& err);
+    void take_tile_group(bool& ok);
+    int tile_ = 0, current_ = 0;
+    uint64_t extra_pass_bytes_ = 0;
+    // Only the router maps, weights, latents and outputs survive between chunks.
+    // The products share the sort scratch, block offsets and hidden planes.
+    struct Group {
+        float *rw, *out;
+        void* latent;
+        ExpertBufs products;
+        int rows = 0;
+    };
+    std::vector<Group> groups_;
+    std::vector<int32_t> offsets_;   // nonempty only for tiles: absolute pair offsets by expert
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all();
     bool alloc_scan_fork(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
@@ -253,7 +271,9 @@ private:
         int card = -1, bk = -1;   // its second card (ExpertTier::peers) and slot in the bounce
         bool ready = false;       // already staged for the next use of this layer
         bool batch = false;       // `host` is page-locked memory: copied in with the layer's others in one batched call
+        int expert = 0;
     };
+    std::vector<Staged> active_;
     // A second card's homes have no RAM place: each crosses to page-locked memory on that card's own link, then to the
     // staging on the main card's, as the RAM tier's do (no peer access between the cards; cudaMemcpyPeer through the
     // host runs one leg after the other, slower). Pinned at init for two layers of the most homes a card holds.

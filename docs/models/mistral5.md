@@ -70,6 +70,10 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
   streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
   again at that width.
+  With experts on a peer, if even the smallest width cannot stage two whole layers, the engine tries two smaller
+  banks of 8 to 64 experts. Each chunk routes first, then each bank copies only the experts selected by any chunk
+  through the usual peer or host path. Products use the same W4A8 kernels as whole layers. External VRAM loans
+  and adapters skip this fallback. If no bank fits, the read still uses decode windows.
   A final tail of up to that many rows stays on the decode windows. `--reproducible` and `--diag-tier-frozen` keep the 320 rows
   beside a peer too.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more

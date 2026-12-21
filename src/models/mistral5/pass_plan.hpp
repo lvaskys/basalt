@@ -92,6 +92,12 @@ inline int whole_rest(int rows, int chunk, int chunks, int tail_rows) {
     return chunks > 1 && rest > 0 && rest <= tail_rows ? chunks - 1 : chunks;
 }
 
+/// The last whole-layer retry has no further loan available. External loans reserve just one bank.
+/// Tiled routing runs outside the layer context required by adapters.
+inline bool peer_tiles_fit_path(int banks, int peer_homes, bool adapters) {
+    return banks == 2 && peer_homes > 0 && !adapters;
+}
+
 /// The bytes above the floor to ask of the tier for a prompt that needs `need`, `avail` of them there now (`loan` of those the
 /// tier's loan, one block). The staging is one block too (`staging` bytes): when the free memory beside the loan, the `floor`
 /// included (the prompt leaves as much of the loan unused), cannot hold it, the loan has to hold it whole, however much the two
