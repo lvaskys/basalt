@@ -128,6 +128,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         if (stopped) {   // the next layers' copies may still be on their way to the staging: close the path
             prompt_->use(0);
             rows = 0;
+            prompt_->discard_replay();
             return prompt_end(err);
         }
         for (int s = 0; s < S; ++s) {
@@ -160,6 +161,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         prompt_->hold(false);
         err = e.what();
         std::string rest;   // the path closes: nothing of this read is left for a next one
+        prompt_->discard_replay();
         (void) prompt_end(rest);
         return false;
     }

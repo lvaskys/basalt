@@ -122,10 +122,14 @@ public:
     void hold(bool h) { hold_ = h; }
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
-    bool cancel_tiles(cudaStream_t st, std::string& err) { return !tile_ || end(st, err); }
+    void discard_replay() { recent_rows_.clear(); }
+    bool cancel_tiles(cudaStream_t st, std::string& err) {
+        discard_replay();
+        return !tile_ || end(st, err);
+    }
     /// Restore borrowed expert storage and publish the tables after a prompt, image or KV allocation.
     /// A nested loan restores only the arena mapped when that specific operation began.
-    bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1);
+    bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1, int recent = 0);
     bool began() const { return began_; }
     /// True when the prompt chunk owns separate expert output and hidden-plane buffers beside the mixer's projection. A routed read
     /// has its choices and activations back on the host before its experts run, so none of them run beside the mixer.
@@ -213,6 +217,9 @@ private:
     bool plan_peer_tiles(int rows, int want, int most, uint64_t avail, int& pass, std::string& err);
     bool alloc_pass(int pass, int tail_rows, std::string& err);
     void take_tile_group(bool& ok);
+    static constexpr int kRecentRows = 1536;
+    std::vector<int32_t> recent_;   // [layer][kRecentRows][n_used]
+    std::vector<int> recent_rows_;
     int tile_ = 0, current_ = 0;
     uint64_t extra_pass_bytes_ = 0;
     // Only the router maps, weights, latents and outputs survive between chunks.

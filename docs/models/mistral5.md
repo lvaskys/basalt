@@ -74,6 +74,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   banks of 8 to 64 experts. Each chunk routes first, then each bank copies only the experts selected by any chunk
   through the usual peer or host path. Products use the same W4A8 kernels as whole layers. External VRAM loans
   and adapters skip this fallback. If no bank fits, the read still uses decode windows.
+  When the tier is learning, a completed tiled read replays up to 1,536 recent rows of routing decisions after
+  returning the loan. Only the 48 most frequently used experts per layer can enter the cache during replay.
   A final tail of up to that many rows stays on the decode windows. `--reproducible` and `--diag-tier-frozen` keep the 320 rows
   beside a peer too.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more

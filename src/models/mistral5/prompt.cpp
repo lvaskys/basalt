@@ -293,6 +293,7 @@ void PromptPath::free_all() {
     staging_ = nullptr;
     stage_n_ = 0;
     offsets_.clear();
+    discard_replay();
     tile_ = current_ = 0;
     extra_pass_bytes_ = 0;
     groups_.clear();
@@ -621,9 +622,12 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
     began_ = aged_ = false;
     routed_end();
-    cudaStreamSynchronize(st);
+    const bool synced = cudaStreamSynchronize(st) == cudaSuccess;
+    const int recent = !synced || recent_rows_.empty() ? 0 : *std::min_element(recent_rows_.begin(), recent_rows_.end());
     free_all();
-    return restore_tier(st, err, boundary_);
+    if (!restore_tier(st, err, boundary_, recent)) return false;
+    if (!synced) err = "the prompt failed before restoring the expert tier";
+    return synced;
 }
 
 uint64_t PromptPath::held_bytes() const {
@@ -631,7 +635,7 @@ uint64_t PromptPath::held_bytes() const {
     return work_bytes(rows_) + extra_pass_bytes_ + (staging_ ? staging_bytes() : 0);
 }
 
-bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundary) {
+bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundary, int recent) {
     if (!m_.experts()->release_copies(st, err)) return false;
     core::ExpertTier* tier = m_.tier();
     if (boundary >= 0) {
@@ -645,6 +649,10 @@ bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundar
             err.clear();
         }
         tier->grow();
+    }
+    if (recent) {
+        tier->settle();
+        if (!m_.experts()->learn_prompt(recent_.data(), kRecentRows * m_.geo().n_used, recent, err)) return false;
     }
     if (!m_.experts()->prompt_begin(st, err)) return false;
     if (cudaStreamSynchronize(st) == cudaSuccess) return true;

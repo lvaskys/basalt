@@ -35,6 +35,10 @@ bool PromptPath::plan_peer_tiles(int rows, int want, int most, uint64_t avail, i
             pass = plan.chunks;
             tile_ = plan.experts;
             extra_pass_bytes_ = plan.extra;
+            if (!tier->frozen()) {
+                recent_rows_.assign(g.n_moe, 0);
+                recent_.resize((size_t) kRecentRows * g.n_used * g.n_moe);
+            }
             offsets_.resize((size_t) pass * (NE + 1));
             basalt::log::info("basalt mistral5", "prompt path: %d x %d rows, two banks of %d experts, %llu MiB staging",
                               pass, rows_, tile_, (unsigned long long) (plan.staging >> 20));

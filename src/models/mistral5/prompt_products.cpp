@@ -22,6 +22,7 @@
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <cstring>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -216,6 +217,20 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     if (tile_) {
         mx::quantize_tokens(lat, rows, g.n_latent, g.n_latent, groups_[current_].latent, st);
         bk::moe_sort(ids, rows, g.n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, nullptr, st);
+        if (!recent_rows_.empty()) {
+            // Windows train the peer tier as they read. Save a bounded tail alongside the
+            // bounds readback so that a tiled read can do the same after returning the loan.
+            int& seen = recent_rows_[l];
+            const int keep = std::min(rows, kRecentRows);
+            const int prev = std::min(seen, kRecentRows - keep);
+            const size_t stride = (size_t) kRecentRows * g.n_used;
+            int32_t* dst = recent_.data() + stride * l;
+            if (prev) std::memmove(dst, dst + (seen - prev) * g.n_used, prev * g.n_used * sizeof(int32_t));
+            seen = prev + keep;
+            if (cudaMemcpyAsync(dst + prev * g.n_used, ids + (rows - keep) * g.n_used,
+                                keep * g.n_used * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess)
+                throw std::runtime_error("cannot read the prompt's recent choices");
+        }
         groups_[current_].rows = rows;
         const auto bounds = [&](int s) { return offsets_.data() + (size_t) s * (NE + 1); };
         if (cudaMemcpyAsync(bounds(current_), eb_.bounds, (NE + 1) * sizeof(int32_t),
