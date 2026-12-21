@@ -46,15 +46,6 @@ struct ExpertBufs {
     static size_t hidden_bytes(const Geometry& g, int rows);
 };
 
-/// The routed experts of `rows` rows' choices ids [rows][n_used] (a negative id: a pair another card computes, left out)
-/// over the layer's blobs (device tables [n_expert] of the up and down matrices' addresses): the pairs sorted by expert,
-/// the up product (W4A8) on the rows of xq_lat (MXFP8 planes of lat_rows latent rows, gathered by token) with the
-/// squared ReLU into H's MXFP8 planes in its epilogue, the down product's FP32 rows to out [pair = row * n_used + slot]
-/// [n_latent]. The buffers hold max_pairs pairs (rows * n_used at least) and size the products' grids.
-void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
-                     const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
-                     int64_t max_pairs, float* out, cudaStream_t st);
-
 class PromptPath {
 public:
     static constexpr int kMaxChunk = 16384;
@@ -89,6 +80,12 @@ public:
     void hold(bool h) { hold_ = h; }
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
+    /// Return a cancelled tile loan without training the tier on abandoned rows.
+    bool cancel_tiles(cudaStream_t st, std::string& err) {
+        if (offsets_.empty()) return true;
+        recent_rows_ = 0;
+        return end(st, err);
+    }
     bool began() const { return began_; }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
@@ -121,10 +118,10 @@ private:
                  cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
-    void issue(int l, int rows);
+
     size_t staging_bytes() const { return 2 * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all();
-    bool restore_tier(cudaStream_t st, std::string& err);
+    bool restore_tier(cudaStream_t st, std::string& err, int recent = 0);
     void free_all();
     uint64_t work_bytes(int R) const;
 
@@ -149,8 +146,12 @@ private:
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;
+    static constexpr int kRecentRows = 1536;
+    std::vector<int32_t> recent_;   // tiled peer reads only: the most recent choices [layer][kRecentRows][n_used]
+    int recent_rows_ = 0;
+    std::vector<int32_t> offsets_;   // nonempty only for tiles: absolute pair offsets by expert
     struct Staged {
-        int k;
+        int k, expert;
         const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
         uint64_t bytes;
         const uint8_t* peer = nullptr;
@@ -158,6 +159,8 @@ private:
         bool ready = false;       // already staged for the next use of this layer
         bool batch = false;       // `host` is page-locked memory: copied in with the layer's others in one batched call
     };
+    std::vector<Staged> active_;
+    void issue(int half, std::vector<Staged>& copies, bool fill_next = false);
     // A second card's homes have no RAM place: each crosses to page-locked memory on that card's own link, then to the
     // staging on the main card's, as the RAM tier's do (no peer access between the cards; cudaMemcpyPeer through the
     // host runs one leg after the other, slower). Pinned at init for two layers of the most homes a card holds.
